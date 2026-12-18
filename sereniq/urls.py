@@ -17,6 +17,10 @@ Including another URLconf
 from django.contrib import admin
 from django.urls import path, include
 
+admin.site.site_header = 'SereniqHQ Admin'  # heading on every admin page and the login screen
+admin.site.site_title = 'SereniqHQ Admin'   # browser tab suffix
+admin.site.index_title = 'SereniqHQ Admin'  # heading of the admin home page
+
 urlpatterns = [
     path('admin/', admin.site.urls),
     path('api/users/', include('users.urls')),

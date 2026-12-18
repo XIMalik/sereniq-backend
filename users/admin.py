@@ -30,6 +30,34 @@ class UserAdmin(BaseUserAdmin):
     
     readonly_fields = ['date_joined', 'last_login']
 
+    # Non-superusers with user permissions (see "User Support") may only manage ordinary accounts. Without these
+    # limits they could make themselves superuser, or reset a staff password and sign in as that person.
+    PRIVILEGE_FIELDS = ['role', 'is_staff', 'is_superuser', 'groups', 'user_permissions']
+
+    def _protected(self, request, obj):
+        if request.user.is_superuser or obj is None:
+            return False
+        return obj.is_superuser or obj.is_staff or obj.role in ('admin', 'staff')
+
+    def has_change_permission(self, request, obj=None):
+        # also guards the admin's change-password page
+        return not self._protected(request, obj) and super().has_change_permission(request, obj)
+
+    def has_delete_permission(self, request, obj=None):
+        return not self._protected(request, obj) and super().has_delete_permission(request, obj)
+
+    def get_readonly_fields(self, request, obj=None):
+        fields = list(super().get_readonly_fields(request, obj))
+        if obj is not None and not request.user.is_superuser:
+            fields += self.PRIVILEGE_FIELDS
+        return fields
+
+    def get_fieldsets(self, request, obj=None):
+        if obj is None and not request.user.is_superuser:
+            # new accounts get the model default role (team_member)
+            return ((None, {'classes': ('wide',), 'fields': ('email', 'name', 'password1', 'password2')}),)
+        return super().get_fieldsets(request, obj)
+
 
 @admin.register(Permission)
 class PermissionAdmin(admin.ModelAdmin):

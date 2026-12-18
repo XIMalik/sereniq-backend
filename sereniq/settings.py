@@ -32,10 +32,8 @@ load_dotenv(os.path.join(BASE_DIR, '.env'))
 # See https://docs.djangoproject.com/en/6.0/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-&b_p1^8qz%8pq^0rcg)zo4n1t0f_w32cbqk=d5)1i1*shzp8t_'
-
-# SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+SECRET_KEY = os.getenv('SECRET_KEY')
+DEBUG = os.getenv('DEBUG')
 
 ALLOWED_HOSTS = ["fld380c7-8080.uks1.devtunnels.ms", "localhost", "127.0.0.1", "sereniq-backend.onrender.com", ".onrender.com", "sereniqfe.netlify.app", "localhost:8080", "localhost:3000"]
 
@@ -90,24 +88,24 @@ WSGI_APPLICATION = 'sereniq.wsgi.application'
 # Database
 # https://docs.djangoproject.com/en/6.0/ref/settings/#databases
 
-# DATABASES = {
-#     'default': {
-#         'ENGINE': 'django.db.backends.postgresql',
-#         'NAME': os.getenv('DB_NAME', 'sereniq_db'),
-#         'USER': os.getenv('DB_USERNAME', 'sereniq_admin'),
-#         'PASSWORD': os.getenv('DB_PASSWORD', 'sereniq_password'),
-#         'HOST': os.getenv('DB_HOST', 'localhost'),
-#         'PORT': os.getenv('DB_PORT', '5432'),
-#     }
-# }
-
 DATABASES = {
-    "default": dj_database_url.config(
-        default=os.environ.get("DATABASE_URL"),
-        conn_max_age=600,
-        conn_health_checks=True,
-    )
+    'default': {
+        'ENGINE': 'django.db.backends.postgresql',
+        'NAME': os.getenv('DB_NAME', 'sereniq_db'),
+        'USER': os.getenv('DB_USERNAME', 'sereniq_admin'),
+        'PASSWORD': os.getenv('DB_PASSWORD', 'sereniq_password'),
+        'HOST': os.getenv('DB_HOST', 'localhost'),
+        'PORT': os.getenv('DB_PORT', '5432'),
+    }
 }
+
+# DATABASES = {
+#     "default": dj_database_url.config(
+#         default=os.environ.get("DATABASE_URL"),
+#         conn_max_age=600,
+#         conn_health_checks=True,
+#     )
+# }
 
 # Password validation
 # https://docs.djangoproject.com/en/6.0/ref/settings/#auth-password-validators
@@ -169,6 +167,11 @@ REST_FRAMEWORK = {
         'rest_framework.filters.SearchFilter',
         'rest_framework.filters.OrderingFilter',
     ],
+    # Public respondent endpoints only (see forms/respondent_views.py); everything else is unthrottled.
+    'DEFAULT_THROTTLE_RATES': {
+        'assessment_read': '300/min',
+        'assessment_submit': '500/hour',
+    },
 }
 CSRF_TRUSTED_ORIGINS = ["http://localhost:3000", "http://localhost:8000", "https://sereniqfe.netlify.app", "https://fld380c7-8080.uks1.devtunnels.ms", "https://sereniqglobal.com"]
 

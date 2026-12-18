@@ -16,6 +16,7 @@ from .scoring import (
 )
 from .serializers import AssessmentCampaignSerializer, BulkAccessKeySerializer, OrganisationSerializer
 
+OPEN_TEXT_NOT_AGGREGATED = 'This form is free text. It is not scored or aggregated; its answers are only readable in the admin.'
 ATTRIBUTABLE_ADMIN_ONLY = 'Results for this instrument are attributable and visible to administrators only.'
 
 
@@ -44,6 +45,8 @@ class OrganisationViewSet(viewsets.ModelViewSet):
         """Organisation-wide total for one form (?form=<id>) across all its campaigns. No group breakdown."""
         organisation = self.get_object()
         form = get_object_or_404(Form.objects.exclude(instrument_code=''), pk=request.query_params.get('form'))
+        if form.scale_type == 'open_text':
+            return Response({'error': OPEN_TEXT_NOT_AGGREGATED}, status=status.HTTP_400_BAD_REQUEST)
         if form.is_attributable and not _is_admin(request.user):
             return Response({'error': ATTRIBUTABLE_ADMIN_ONLY}, status=status.HTTP_403_FORBIDDEN)
         return Response(aggregate_organisation_form(organisation, form))
@@ -87,7 +90,7 @@ class CampaignViewSet(viewsets.ModelViewSet):
         if request.method == 'GET':
             keys = campaign.access_keys.select_related('form')
             return Response([
-                {'key': str(k.key), 'form': k.form_id, 'instrument_code': k.form.instrument_code,
+                {'key': str(k.key), 'form': k.form_id, 'instrument_code': k.form.instrument_code if k.form else None,
                  'group_label': k.group_label, 'used': k.used_at is not None, 'expires_at': k.expires_at}
                 for k in keys
             ])
@@ -98,16 +101,20 @@ class CampaignViewSet(viewsets.ModelViewSet):
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
         expires_at = timezone.now() + timedelta(days=data['expires_in_days']) if data['expires_in_days'] else None
-        keys = AccessKey.objects.bulk_create([
-            AccessKey(
-                campaign=campaign, form=data['form'], group_label=data['group_label'], is_single_use=True,
-                company_name=campaign.organisation.name, expires_at=expires_at,
-                has_pilot_access=campaign.package_tier == 'pilot', has_sub_access=campaign.package_tier == 'full',
-            )
+        keys = [
+            AccessKey(campaign=campaign, form=data['form'], department=data['department'],
+                      group_label=data['group_label'], expires_at=expires_at)
             for _ in range(data['count'])
-        ])
+        ]
+        for key in keys:
+            key.sync_from_links()  # bulk_create skips save()
+        AccessKey.objects.bulk_create(keys)
+        if data['chosen_forms']:
+            for key in keys:
+                key.forms.set(data['chosen_forms'])
         return Response(
-            {'count': len(keys), 'form': data['form'].id, 'group_label': data['group_label'],
+            {'count': len(keys), 'form': data['form'].id if data['form'] else None,
+             'group_label': keys[0].group_label,
              'keys': [str(k.key) for k in keys]},
             status=status.HTTP_201_CREATED)
 
@@ -126,6 +133,10 @@ class CampaignViewSet(viewsets.ModelViewSet):
         explicit = bool(request.query_params.get('form'))
         results = []
         for form in self._forms_for_request(request, campaign):
+            if form.scale_type == 'open_text':
+                results.append({'form': {'id': form.id, 'instrument_code': form.instrument_code},
+                                'open_text': True, 'note': OPEN_TEXT_NOT_AGGREGATED})
+                continue
             if form.is_attributable and not _is_admin(request.user):
                 if explicit:
                     return Response({'error': ATTRIBUTABLE_ADMIN_ONLY}, status=status.HTTP_403_FORBIDDEN)
@@ -151,6 +162,8 @@ class CampaignViewSet(viewsets.ModelViewSet):
         pilot_campaign, full_campaign = (campaign, other) if campaign.package_tier == 'pilot' else (other, campaign)
         pilot_form = get_object_or_404(pilot_campaign.forms, instrument_code=code)
         full_form = get_object_or_404(full_campaign.forms, instrument_code=code)
+        if full_form.scale_type == 'open_text':
+            return Response({'error': OPEN_TEXT_NOT_AGGREGATED}, status=status.HTTP_400_BAD_REQUEST)
         if pilot_form.is_attributable and not _is_admin(request.user):
             return Response({'error': ATTRIBUTABLE_ADMIN_ONLY}, status=status.HTTP_403_FORBIDDEN)
         return Response(compare_tiers(
@@ -162,6 +175,8 @@ class CampaignViewSet(viewsets.ModelViewSet):
         """Anonymised raw answers as CSV for one form (?form=<id>). No key or submission identifiers."""
         campaign = self.get_object()
         form = get_object_or_404(campaign.forms, pk=request.query_params.get('form'))
+        if form.scale_type == 'open_text':
+            return Response({'error': OPEN_TEXT_NOT_AGGREGATED}, status=status.HTTP_400_BAD_REQUEST)
         if form.is_attributable and not _is_admin(request.user):
             return Response({'error': ATTRIBUTABLE_ADMIN_ONLY}, status=status.HTTP_403_FORBIDDEN)
         try:

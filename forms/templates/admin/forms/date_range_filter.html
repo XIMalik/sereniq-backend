@@ -1,0 +1,11 @@
+{% with choice=choices.0 %}
+<details data-filter-title="{{ title }}" open>
+  <summary>By {{ title }}</summary>
+  <form method="get" style="padding: 0 15px 8px;">
+    {% for name, value in choice.others %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
+    <p><label>From <input type="date" name="from" value="{{ choice.from }}"></label></p>
+    <p><label>To <input type="date" name="to" value="{{ choice.to }}"></label></p>
+    <input type="submit" value="Apply">
+  </form>
+</details>
+{% endwith %}

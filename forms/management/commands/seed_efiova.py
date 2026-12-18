@@ -5,11 +5,15 @@ from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 
-from forms.models import Form, Question, QuestionOption
+from forms.models import Form, Question, QuestionOption, Role, FormAudience
 
 User = get_user_model()
 
 FIXTURE_PATH = Path(__file__).resolve().parents[2] / 'fixtures' / 'efiova' / 'instruments.json'
+LABS_FIXTURE_PATH = Path(__file__).resolve().parents[2] / 'fixtures' / 'efiova' / 'scenario_labs.json'
+LAB_CODES = ['EILL-LAB-A', 'EILL-LAB-B']
+LAB_DIMENSIONS = ['prioritisation', 'decision_rights', 'evidence_adaptation', 'cross_functional',
+                  'capacity_management', 'follow_through']
 
 # Expected item counts live here, not in the fixture, so a bad fixture cannot redefine them.
 EXPECTED_FULL = {'EPA': 10, 'WDAI': 18, 'OCEI': 12, 'CRI': 18, 'CPDA': 12, 'EILL': 18, 'ESS': 12}
@@ -50,6 +54,15 @@ def validate_fixture(data):
         expected_version = FULL_VERSION if tier == 'full' else EXPECTED_PILOT_VERSIONS[code]
         items = inst['items']
         label = f'{code} {tier}'
+        if inst.get('form_group') not in {c for c, _ in Form.FORM_GROUP_CHOICES}:
+            errors.append(f'{label}: bad form_group {inst.get("form_group")!r}')
+        if not inst.get('allocation_guidance', '').strip():
+            errors.append(f'{label}: missing allocation_guidance')
+        errors.extend(f'{label}: {problem}' for problem in audience_problems(inst))
+        acronym = inst.get('title_acronym', '')
+        initials = ''.join(w[0] for w in inst['instrument_name'].replace('–', ' ').split()).upper()
+        if acronym != initials:
+            errors.append(f'{label}: title_acronym {acronym!r} does not match the name {inst["instrument_name"]!r} ({initials})')
         if len(items) != expected:
             errors.append(f'{label}: expected {expected} items, found {len(items)}')
         if inst['version'] != expected_version:
@@ -98,10 +111,71 @@ def validate_fixture(data):
     return seen
 
 
+def validate_labs(data):
+    """Scenario Lab fixture: two open-text forms, six decision-record boxes plus the facilitator-inject box."""
+    labs = data.get('instruments')
+    if not isinstance(labs, list) or [i.get('instrument_code') for i in labs] != LAB_CODES:
+        raise CommandError(f'Scenario lab fixture must contain exactly {LAB_CODES} in that order.')
+    errors = []
+    for inst in labs:
+        code = inst['instrument_code']
+        items = inst['items']
+        if inst['version'] != '1.0' or inst['package_tier'] != 'full' or inst['scale_type'] != 'open_text':
+            errors.append(f'{code}: expected version 1.0, full tier, open_text scale')
+        if inst.get('form_group') not in {c for c, _ in Form.FORM_GROUP_CHOICES}:
+            errors.append(f'{code}: bad form_group {inst.get("form_group")!r}')
+        if not inst.get('allocation_guidance', '').strip():
+            errors.append(f'{code}: missing allocation_guidance')
+        errors.extend(f'{code}: {problem}' for problem in audience_problems(inst))
+        if [i['item_number'] for i in items] != list(range(1, 8)):
+            errors.append(f'{code}: expected 7 items numbered 1-7')
+        elif [i['dimension'] for i in items] != LAB_DIMENSIONS + ['']:
+            errors.append(f'{code}: items must map to the six EILL dimensions, then the facilitator-inject box')
+        for item in items:
+            if item['item_code'] != f'{code}-{item["item_number"]:02d}' or not item['text'].strip():
+                errors.append(f'{code}: bad item {item["item_code"]}')
+    if errors:
+        raise CommandError('Scenario lab fixture validation failed:\n  ' + '\n  '.join(errors))
+    return {(i['instrument_code'], 'full'): i for i in labs}
+
+
+def lab_form_fields(inst, order):
+    return {
+        'title': inst['title'],
+        'description': inst['description'],
+        'form_type': 'assessment',
+        'type': 'sub',
+        'code': inst['instrument_code'],
+        'order': order,
+        'instrument_code': inst['instrument_code'],
+        'instrument_name': inst['instrument_name'],
+        'version': inst['version'],
+        'respondent_role': inst['respondent_role'],
+        'reference_period': inst['reference_period'],
+        'instructions': inst['instructions'],
+        'privacy_notice': inst['privacy_notice'],
+        'scale_type': inst['scale_type'],
+        'na_option': inst['na_option'],
+        'is_attributable': inst['is_attributable'],
+    }
+
+
+def lab_snapshot(inst, order):
+    return {
+        'form': lab_form_fields(inst, order),
+        'questions': [{
+            'question_text': item['text'], 'question_type': 'long_text', 'required': item['required'],
+            'order': item['item_number'], 'reverse_scored': False, 'min_value': None, 'max_value': None,
+            'item_number': item['item_number'], 'item_code': item['item_code'], 'dimension': item['dimension'],
+            'construct_key': '', 'polarity': '', 'options': [],
+        } for item in inst['items']],
+    }
+
+
 def form_fields(inst):
     code, tier = inst['instrument_code'], inst['package_tier']
     return {
-        'title': f'{inst["instrument_name"]} ({code}) – {TIER_LABEL[tier]}',
+        'title': f'{inst["instrument_name"]} ({inst["title_acronym"]}) – {TIER_LABEL[tier]}',
         'description': inst['intro'],
         'form_type': 'assessment',
         'type': TIER_TO_TYPE[tier],
@@ -118,6 +192,44 @@ def form_fields(inst):
         'na_option': inst['na_option'],
         'is_attributable': inst['is_attributable'],
     }
+
+
+def audience_problems(inst):
+    """intended_for is a list of {department: slug, condition: text}; every department must exist."""
+    rows = inst.get('intended_for')
+    if not isinstance(rows, list) or not rows or not all(isinstance(r, dict) and r.get('department') for r in rows):
+        return ['intended_for must be a non-empty list of {"department", "condition"} entries']
+    slugs = [r['department'] for r in rows]
+    problems = []
+    if len(set(slugs)) != len(slugs):
+        problems.append('intended_for lists a department twice')
+    missing = sorted(set(slugs) - set(Role.objects.filter(slug__in=slugs).values_list('slug', flat=True)))
+    if missing:
+        problems.append(f'unknown department(s) {missing}: add them in the admin or run migrate')
+    return problems
+
+
+def apply_audience(form, inst):
+    """
+    Who the form is for. form_group always follows the fixture. allocation_guidance and intended_for are filled in only
+    while the form has none, so values chosen in the admin are never overwritten by a re-seed.
+    Returns True if anything changed.
+    """
+    updates = {}
+    if form.form_group != inst['form_group']:
+        updates['form_group'] = inst['form_group']
+    if not form.allocation_guidance:
+        updates['allocation_guidance'] = inst['allocation_guidance']
+    if updates:
+        Form.objects.filter(pk=form.pk).update(**updates)
+    if form.audience.exists():
+        return bool(updates)
+    roles = {r.slug: r for r in Role.objects.filter(slug__in=[row['department'] for row in inst['intended_for']])}
+    FormAudience.objects.bulk_create([
+        FormAudience(form=form, role=roles[row['department']], condition=row.get('condition', ''))
+        for row in inst['intended_for']
+    ])
+    return True
 
 
 def question_fields(item):
@@ -177,12 +289,14 @@ def current_snapshot(form):
 
 class Command(BaseCommand):
     help = (
-        'Creates or updates the 14 EFIOVA forms (7 full + 7 pilot) from forms/fixtures/efiova/instruments.json. '
+        'Creates or updates the 14 EFIOVA forms (7 full + 7 pilot) from forms/fixtures/efiova/instruments.json, '
+        'plus the 2 EILL scenario lab forms from scenario_labs.json. '
         'Idempotent; refuses to change any form that already has submissions.'
     )
 
     def add_arguments(self, parser):
         parser.add_argument('--fixture', default=str(FIXTURE_PATH), help='Path to the instruments fixture.')
+        parser.add_argument('--labs-fixture', default=str(LABS_FIXTURE_PATH), help='Path to the scenario labs fixture.')
         parser.add_argument('--created-by', help='Email of the user recorded as form creator (default: first admin).')
 
     def handle(self, *args, **options):
@@ -191,6 +305,11 @@ class Command(BaseCommand):
             raise CommandError(f'Fixture not found: {path}')
         data = json.loads(path.read_text(encoding='utf-8'))
         instruments = validate_fixture(data)
+
+        labs_path = Path(options['labs_fixture'])
+        if not labs_path.exists():
+            raise CommandError(f'Scenario labs fixture not found: {labs_path}')
+        labs = validate_labs(json.loads(labs_path.read_text(encoding='utf-8')))
 
         creator = self._creator(options.get('created_by'))
 
@@ -201,6 +320,10 @@ class Command(BaseCommand):
                 for tier in ('full', 'pilot'):
                     outcome = self._sync(instruments[(code, tier)], creator)
                     counts[outcome] += 1
+            for n, code in enumerate(LAB_CODES, 1):
+                inst = labs[(code, 'full')]
+                outcome = self._sync(inst, creator, lab_snapshot(inst, ORDER_BASE + len(INSTRUMENT_ORDER) + n))
+                counts[outcome] += 1
 
         self.stdout.write(self.style.SUCCESS(
             f'EFIOVA seed complete: {counts["created"]} created, {counts["updated"]} updated, '
@@ -218,22 +341,26 @@ class Command(BaseCommand):
             raise CommandError('No admin user exists. Create one or pass --created-by <email>.')
         return user
 
-    def _sync(self, inst, creator):
+    def _sync(self, inst, creator, desired=None):
         code, tier = inst['instrument_code'], inst['package_tier']
         label = f'{code} v{inst["version"]} ({tier})'
         form = Form.objects.filter(
             instrument_code=code, version=inst['version'], type=TIER_TO_TYPE[tier]
         ).first()
-        desired = desired_snapshot(inst)
+        desired = desired or desired_snapshot(inst)
 
         if form is None:
-            self._write(None, desired, creator)
+            form = self._write(None, desired, creator)
+            apply_audience(form, inst)
             self.stdout.write(f'  created   {label}')
             return 'created'
 
+        # These only say who answers the form, so they may change even once it has submissions.
+        regrouped = apply_audience(form, inst)
+
         if current_snapshot(form) == desired:
-            self.stdout.write(f'  unchanged {label}')
-            return 'unchanged'
+            self.stdout.write(f'  {"updated  " if regrouped else "unchanged"} {label}')
+            return 'updated' if regrouped else 'unchanged'
 
         if form.has_submissions():
             raise CommandError(
@@ -261,3 +388,4 @@ class Command(BaseCommand):
                 QuestionOption(question=question, value=v, score=s, numeric_value=n, is_not_applicable=na)
                 for v, s, n, na in options
             ])
+        return form

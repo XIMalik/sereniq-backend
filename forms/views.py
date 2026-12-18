@@ -26,6 +26,14 @@ class FormViewSet(FormLockedMixin, viewsets.ModelViewSet):
     serializer_class = FormSerializer
     permission_classes = [AllowAny]  # Forms are public
 
+    def get_serializer_context(self):
+        context = super().get_serializer_context()
+        key_string = self.request.headers.get('X-ACCESS-KEY')
+        key = validate_access_key(key_string) if key_string else None
+        context['department_id'] = key.department_id if key else None
+        context['company_name'] = key.company_name if key else None
+        return context
+
     def get_queryset(self):
         # For submit action, return all forms (no access key filtering needed)
         if getattr(self, 'action', None) == 'submit':
@@ -59,8 +67,12 @@ class FormViewSet(FormLockedMixin, viewsets.ModelViewSet):
             type_filter = self.request.query_params.get('type')
             if type_filter:
                 queryset = queryset.filter(type=type_filter)
+
+            form_group = self.request.query_params.get('form_group')
+            if form_group:
+                queryset = queryset.filter(form_group=form_group)
             
-        return queryset.order_by('form_type', 'type', 'order')
+        return queryset.prefetch_related('audience__role').order_by('form_type', 'type', 'order')
 
     def perform_create(self, serializer):
         # Only authenticated users can create forms
@@ -78,6 +90,12 @@ class FormViewSet(FormLockedMixin, viewsets.ModelViewSet):
         return [AllowAny()]
 
     @action(detail=False, methods=['get'], permission_classes=[AllowAny])
+    def role_options(self, request):
+        """The departments a form can be intended for: [{value, label}]."""
+        from .models import Role
+        return Response([{'value': r.slug, 'label': r.name} for r in Role.objects.filter(is_active=True)])
+
+    @action(detail=False, methods=['get'], permission_classes=[AllowAny])
     def by_type(self, request):
         """Get forms filtered by type (pilot/sub) with access key validation"""
         form_type = request.query_params.get('type', 'pilot')
@@ -92,6 +110,9 @@ class FormViewSet(FormLockedMixin, viewsets.ModelViewSet):
         # Get accessible forms
         access_info = get_accessible_forms(access_key)
         queryset = access_info['forms'].filter(type=form_type).order_by('form_type', 'order')
+        form_group = request.query_params.get('form_group')
+        if form_group:
+            queryset = queryset.filter(form_group=form_group)
         
         # Add accessibility info
         for form in queryset:
@@ -100,7 +121,8 @@ class FormViewSet(FormLockedMixin, viewsets.ModelViewSet):
             else:
                 form._accessible = access_info['has_sub_access']
         
-        serializer = FormSerializer(queryset, many=True)
+        serializer = FormSerializer(queryset, many=True, context={'department_id': access_key.department_id if access_key else None,
+                                                                  'company_name': access_key.company_name if access_key else None})
         return Response({
             'forms': serializer.data,
             'access_info': {
@@ -125,7 +147,12 @@ class FormViewSet(FormLockedMixin, viewsets.ModelViewSet):
                 'has_pilot_access': access_key.has_pilot_access,
                 'has_sub_access': access_key.has_sub_access,
                 'company_name': access_key.company_name,
-                'expires_at': access_key.expires_at
+                'department': access_key.department.name if access_key.department else None,
+                'expires_at': access_key.expires_at,
+                'forms': [
+                    {'id': f.id, 'title': f.title, 'type': f.type, 'form_group': f.form_group}
+                    for f in get_accessible_forms(access_key)['forms'].order_by('order', 'id')
+                ],
             })
         else:
             return Response({
@@ -257,12 +284,22 @@ class AccessKeyViewSet(viewsets.ModelViewSet):
         has_pilot_access = request.data.get('has_pilot_access', True)
         has_sub_access = request.data.get('has_sub_access', False)
         expires_in_days = request.data.get('expires_in_days')
-        
+
+        from .utils import resolve_key_request, resolve_organisation
+        try:
+            forms, department = resolve_key_request(request.data)
+            organisation = resolve_organisation(request.data.get('organisation'))
+        except ValueError as e:
+            return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
         access_key = generate_access_key(
             company_name=company_name,
             has_pilot_access=has_pilot_access,
             has_sub_access=has_sub_access,
-            expires_in_days=expires_in_days
+            expires_in_days=expires_in_days,
+            forms=forms,
+            department=department,
+            organisation=organisation,
         )
         
         return Response(AccessKeySerializer(access_key).data, status=status.HTTP_201_CREATED)

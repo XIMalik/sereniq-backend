@@ -1,3 +1,4 @@
+import uuid
 from datetime import timedelta
 
 from django.contrib.auth import get_user_model
@@ -104,7 +105,7 @@ class PrivacyTests(EfiovaModelTestBase):
 
     def test_submission_model_has_no_key_ip_or_user_agent_fields(self):
         names = {f.name for f in Submission._meta.get_fields()}
-        self.assertFalse(names & {'access_key', 'key', 'ip_address', 'ip', 'user_agent'})
+        self.assertFalse(names & {'key', 'ip_address', 'ip', 'user_agent'})  # access_key is allowed; see KeyAttributionTests
 
     def test_legacy_submission_unchanged(self):
         form = Form.objects.create(title='Legacy', form_type='survey', created_by=self.user)
@@ -173,12 +174,12 @@ class SeedEfiovaTests(EfiovaModelTestBase):
         return out.getvalue()
 
     def efiova(self):
-        return Form.objects.exclude(instrument_code='')
+        return Form.objects.exclude(instrument_code='').exclude(instrument_code__startswith='EILL-LAB')
 
     def test_seed_creates_14_forms_100_full_and_47_pilot_items(self):
         self.seed()
         self.assertEqual(self.efiova().count(), 14)
-        self.assertEqual(Question.objects.filter(form__type='sub').exclude(form__instrument_code='').count(), 100)
+        self.assertEqual(Question.objects.filter(form__type='sub').exclude(form__instrument_code='').exclude(form__instrument_code__startswith='EILL-LAB').count(), 100)
         self.assertEqual(Question.objects.filter(form__type='pilot').exclude(form__instrument_code='').count(), 47)
 
     def test_seed_is_idempotent(self):
@@ -188,7 +189,7 @@ class SeedEfiovaTests(EfiovaModelTestBase):
         out = self.seed()
         self.assertEqual(before, (Form.objects.count(), Question.objects.count(), QuestionOption.objects.count()))
         self.assertEqual(ids, set(Question.objects.values_list('id', flat=True)))  # rows untouched
-        self.assertIn('14 unchanged', out)
+        self.assertIn('16 unchanged', out)
 
     def test_options_and_metadata(self):
         self.seed()
@@ -202,7 +203,7 @@ class SeedEfiovaTests(EfiovaModelTestBase):
         epa_p = Form.objects.get(instrument_code='EPA', type='pilot')
         self.assertEqual(epa_p.questions.get(item_number=2).construct_key, 'EPA-F-03')
         self.assertEqual(epa_p.questions.get(item_number=2).polarity, 'negative')
-        self.assertEqual(epa_p.questions.get(item_number=1).options.count(), 5)  # EPA has no N/A
+        self.assertEqual(epa_p.questions.get(item_number=1).options.count(), 6)  # 5 scale points + Not enough visibility
         wdai = Form.objects.get(instrument_code='WDAI', type='sub')
         self.assertTrue(all(q.polarity == 'negative' for q in wdai.questions.all()))
         self.assertTrue(Form.objects.get(instrument_code='CPDA', type='pilot').is_attributable)
@@ -224,7 +225,7 @@ class SeedEfiovaTests(EfiovaModelTestBase):
                 self.seed(fixture=str(path))
         self.assertNotEqual(form.questions.get(item_number=1).question_text, 'Changed wording.')
 
-        self.assertIn('14 unchanged', self.seed())  # identical fixture is fine even with submissions
+        self.assertIn('16 unchanged', self.seed())  # identical fixture is fine even with submissions
 
     def test_updates_form_without_submissions(self):
         self.seed()
@@ -516,7 +517,7 @@ class ReportingApiTests(ReportingTestBase):
         self.assertEqual(len(res.json()['keys']), 3)
         keys = AccessKey.objects.filter(campaign=c)
         self.assertEqual(keys.count(), 3)
-        self.assertTrue(all(k.is_single_use and k.group_label == 'A' and k.form_id == self.epa.id and k.expires_at
+        self.assertTrue(all(not k.is_single_use and k.group_label == 'A' and k.form_id == self.epa.id and k.expires_at
                             and k.has_sub_access and not k.has_pilot_access for k in keys))
         listing = admin.get(f'/api/campaigns/{c.id}/access-keys/').json()
         self.assertEqual({k['used'] for k in listing}, {False})
@@ -664,7 +665,7 @@ class CampaignKeyValidationTests(ReportingTestBase):
     def test_key_must_match_campaign_form_and_labels(self):
         c = self.campaign([self.epa], labels=('A',))
         AccessKey(campaign=c, form=self.epa, group_label='A').full_clean()
-        for kwargs in ({'form': self.wdai_full}, {'form': None}, {'form': self.epa, 'group_label': 'Z'}):
+        for kwargs in ({'form': self.wdai_full}, {'form': self.epa, 'group_label': 'Z'}):
             with self.assertRaises(Exception):
                 AccessKey(campaign=c, **{'group_label': '', **kwargs}).full_clean()
 
@@ -798,3 +799,675 @@ class UserDeletionTests(ReportingTestBase):
                                   Submission.objects.count(), Answer.objects.count()))
         self.assertIsNone(Form.objects.get(pk=legacy.pk).created_by)
         self.assertIsNone(Form.objects.get(pk=self.epa.pk).created_by)
+
+
+class KeyFormAssignmentTests(EfiovaModelTestBase):
+    """Access keys open a custom set of forms; form_group bundles forms by who answers them."""
+
+    def setUp(self):
+        self.epa, _ = self.make_form('EPA', order=101)
+        self.cri, _ = self.make_form('CRI', order=102)
+        self.eill, _ = self.make_form('EILL', order=103)
+        Form.objects.filter(pk=self.epa.pk).update(form_group='employees')
+        Form.objects.filter(pk=self.cri.pk).update(form_group='visibility_staff')
+        Form.objects.filter(pk=self.eill.pk).update(form_group='executives')
+        self.client.defaults['HTTP_HOST'] = 'localhost'
+
+    def ids(self, response):
+        data = response.json()
+        data = data.get('results', data) if isinstance(data, dict) else data
+        return {f['id'] for f in data}
+
+    def test_key_with_assigned_forms_sees_only_those(self):
+        key = AccessKey.objects.create(company_name='Acme', has_pilot_access=False, has_sub_access=False)
+        key.forms.set([self.epa, self.eill])
+        r = self.client.get('/api/forms/', HTTP_X_ACCESS_KEY=str(key.key))
+        self.assertEqual(self.ids(r), {self.epa.pk, self.eill.pk})
+        self.assertEqual(self.client.get(f'/api/forms/{self.cri.pk}/', HTTP_X_ACCESS_KEY=str(key.key)).status_code, 404)
+
+    def test_assigned_forms_override_tier_flags(self):
+        # a sub form is reachable even on a pilot-only key once it is assigned
+        key = AccessKey.objects.create(has_pilot_access=True, has_sub_access=False)
+        key.forms.set([self.cri])
+        self.assertEqual(self.ids(self.client.get('/api/forms/', HTTP_X_ACCESS_KEY=str(key.key))), {self.cri.pk})
+
+    def test_key_without_forms_keeps_tier_behaviour(self):
+        key = AccessKey.objects.create(has_pilot_access=True, has_sub_access=True)
+        r = self.client.get('/api/forms/', HTTP_X_ACCESS_KEY=str(key.key))
+        self.assertEqual(self.ids(r), {self.epa.pk, self.cri.pk, self.eill.pk})
+
+    def test_no_key_sees_nothing(self):
+        self.assertEqual(self.ids(self.client.get('/api/forms/')), set())
+
+    def test_form_group_filter(self):
+        key = AccessKey.objects.create()
+        key.forms.set([self.epa, self.cri, self.eill])
+        r = self.client.get('/api/forms/?form_group=executives', HTTP_X_ACCESS_KEY=str(key.key))
+        self.assertEqual(self.ids(r), {self.eill.pk})
+
+    def test_validate_key_lists_forms(self):
+        key = AccessKey.objects.create()
+        key.forms.set([self.epa])
+        r = self.client.post('/api/forms/validate_key/', {'access_key': str(key.key)}, content_type='application/json')
+        self.assertEqual([f['id'] for f in r.json()['forms']], [self.epa.pk])
+        self.assertEqual(r.json()['forms'][0]['form_group'], 'employees')
+
+    def test_inactive_or_expired_key_sees_nothing(self):
+        key = AccessKey.objects.create(is_active=False)
+        key.forms.set([self.epa])
+        self.assertEqual(self.ids(self.client.get('/api/forms/', HTTP_X_ACCESS_KEY=str(key.key))), set())
+
+    def test_admin_generates_key_for_forms_and_groups(self):
+        self.client.force_login(self.user)
+        r = self.client.post('/api/access-keys/generate/', {
+            'company_name': 'Acme', 'form_ids': [self.epa.pk], 'form_groups': ['executives'],
+        }, content_type='application/json')
+        self.assertEqual(r.status_code, 201, r.content)
+        self.assertEqual(set(r.json()['forms']), {self.epa.pk, self.eill.pk})
+
+    def test_generate_rejects_unknown_form_or_group(self):
+        self.client.force_login(self.user)
+        for body in ({'form_ids': [99999]}, {'form_groups': ['nonsense']}):
+            r = self.client.post('/api/access-keys/generate/', {'company_name': 'A', **body}, content_type='application/json')
+            self.assertEqual(r.status_code, 400)
+        self.assertEqual(AccessKey.objects.count(), 0)
+
+    def test_assign_forms_replaces_and_clears(self):
+        self.client.force_login(self.user)
+        key = AccessKey.objects.create(company_name='Acme')
+        url = f'/api/admin/access-keys/{key.pk}/assign_forms/'
+        self.client.patch(url, {'form_ids': [self.epa.pk, self.cri.pk]}, content_type='application/json')
+        self.assertEqual(set(key.forms.values_list('pk', flat=True)), {self.epa.pk, self.cri.pk})
+        self.client.patch(url, {'form_ids': []}, content_type='application/json')
+        self.assertFalse(key.forms.exists())
+
+    def test_form_group_change_allowed_on_locked_form(self):
+        form, q = self.make_form('WDAI', order=110)
+        Submission.objects.create(form=form)
+        self.assertTrue(form.is_locked)
+        form.form_group = 'employees'
+        form.save()  # not frozen wording
+
+
+class SeedFormGroupTests(TestCase):
+    def test_seed_sets_groups_and_acronym_titles(self):
+        from django.core.management import call_command
+        User.objects.create_user('a@example.com', 'pw', name='A', role='admin')
+        call_command('seed_efiova', verbosity=0)
+        groups = {f.instrument_code: f.form_group for f in Form.objects.exclude(instrument_code='').exclude(instrument_code__startswith='EILL-LAB')}
+        self.assertEqual(groups, {'EPA': 'employees', 'WDAI': 'employees', 'OCEI': 'employees', 'CRI': 'visibility_staff',
+                                  'CPDA': 'process_owners', 'EILL': 'executives', 'ESS': 'invited_employees'})
+        self.assertIn('(OCP)', Form.objects.get(instrument_code='EPA', type='sub').title)
+        self.assertEqual(Form.objects.exclude(form_group='').count(), 16)
+
+
+class RespondentApiTests(EfiovaModelTestBase):
+    """Public key-based API: GET /api/assessments/<key>/ and POST .../forms/<id>/submit/."""
+
+    def setUp(self):
+        from django.core.cache import cache
+        cache.clear()  # throttle counters
+        self.client.defaults['HTTP_HOST'] = 'localhost'
+        self.form, self.q1 = self.make_form('EPA', order=101)
+        self.q1.required = True
+        self.q1.question_type = 'likert'
+        self.q1.save()
+        self.q1.options.all().delete()
+        self.opts = {n: QuestionOption.objects.create(question=self.q1, value=str(n), numeric_value=n, score=n) for n in range(1, 6)}
+        self.na = QuestionOption.objects.create(question=self.q1, value='Not enough visibility', is_not_applicable=True)
+        self.q2 = Question.objects.create(form=self.form, question_text='Why?', question_type='long_text', required=False, order=2)
+        self.key = AccessKey.objects.create(company_name='Acme')
+        self.key.forms.set([self.form])
+        self.base = f'/api/assessments/{self.key.key}/'
+        self.submit_url = f'{self.base}forms/{self.form.pk}/submit/'
+
+    def post(self, body, url=None):
+        return self.client.post(url or self.submit_url, body, content_type='application/json')
+
+    def test_get_returns_forms_without_scoring_metadata(self):
+        r = self.client.get(self.base)
+        self.assertEqual(r.status_code, 200)
+        form = r.json()['forms'][0]
+        self.assertEqual(form['id'], self.form.pk)
+        q = form['questions'][0]
+        self.assertEqual(len(q['options']), 6)
+        for hidden in ('polarity', 'dimension', 'construct_key', 'item_code'):
+            self.assertNotIn(hidden, q)
+        self.assertNotIn('score', q['options'][0])
+
+    def test_only_assigned_forms_and_bad_keys(self):
+        other, _ = self.make_form('CRI', order=102)
+        self.assertEqual(self.client.get(f'{self.base}forms/{other.pk}/').status_code, 404)
+        for bad in ('not-a-uuid', str(uuid.uuid4())):
+            self.assertEqual(self.client.get(f'/api/assessments/{bad}/').status_code, 403)
+        self.key.is_active = False
+        self.key.save()
+        self.assertEqual(self.client.get(self.base).status_code, 403)
+
+    def test_submit_by_option_numeric_and_na(self):
+        body = {'consent_acknowledged': True, 'answers': [{'question': self.q1.pk, 'option': self.opts[4].pk}]}
+        self.assertEqual(self.post(body).status_code, 201)
+        body['answers'] = [{'question': self.q1.pk, 'numeric_value': 2}]
+        self.assertEqual(self.post(body).status_code, 201)
+        body['answers'] = [{'question': self.q1.pk, 'is_not_applicable': True}]
+        self.assertEqual(self.post(body).status_code, 201)
+        got = list(Answer.objects.order_by('id').values_list('numeric_value', 'is_not_applicable'))
+        self.assertEqual(got, [(4, False), (2, False), (None, True)])
+
+    def test_submission_stores_no_identity(self):
+        self.client.force_login(self.user)  # even a logged-in admin must not be attached
+        r = self.post({'consent_acknowledged': True, 'answers': [{'question': self.q1.pk, 'numeric_value': 3}]})
+        self.assertEqual(r.status_code, 201)
+        sub = Submission.objects.get()
+        self.assertIsNone(sub.submitted_by)
+        self.assertEqual(sub.submitted_at.hour, 0)
+        self.assertNotIn('id', r.json())
+
+    def test_validation_errors_write_nothing(self):
+        cases = [
+            {'consent_acknowledged': False, 'answers': [{'question': self.q1.pk, 'numeric_value': 3}]},   # no consent
+            {'consent_acknowledged': True, 'answers': []},                                               # required missing
+            {'consent_acknowledged': True, 'answers': [{'question': self.q1.pk, 'numeric_value': 3}] * 2},  # duplicate
+            {'consent_acknowledged': True, 'answers': [{'question': 99999, 'numeric_value': 3}]},        # unknown question
+            {'consent_acknowledged': True, 'answers': [{'question': self.q1.pk, 'option': 99999}]},      # foreign option
+            {'consent_acknowledged': True, 'answers': [{'question': self.q1.pk, 'numeric_value': 9}]},   # out of range
+            {'consent_acknowledged': True, 'process_name': 'x', 'answers': [{'question': self.q1.pk, 'numeric_value': 3}]},
+        ]
+        for body in cases:
+            self.assertEqual(self.post(body).status_code, 400, body)
+        self.assertEqual(Submission.objects.count(), 0)
+        self.assertEqual(Answer.objects.count(), 0)
+
+    def test_free_text_stored_and_optional(self):
+        base = {'consent_acknowledged': True}
+        r = self.post({**base, 'answers': [{'question': self.q1.pk, 'numeric_value': 3},
+                                           {'question': self.q2.pk, 'answer_text': '  my reasoning  '}]})
+        self.assertEqual(r.status_code, 201)
+        self.assertEqual(Answer.objects.get(question=self.q2).answer_text, 'my reasoning')
+        r = self.post({**base, 'answers': [{'question': self.q1.pk, 'numeric_value': 3}, {'question': self.q2.pk, 'answer_text': '   '}]})
+        self.assertEqual(r.status_code, 201)
+        self.assertEqual(Answer.objects.filter(question=self.q2).count(), 1)  # blank text not stored
+
+    def test_required_free_text(self):
+        Question.objects.filter(pk=self.q2.pk).update(required=True)
+        r = self.post({'consent_acknowledged': True, 'answers': [{'question': self.q1.pk, 'numeric_value': 3}]})
+        self.assertEqual(r.status_code, 400)
+
+    def test_submitting_locks_the_form(self):
+        self.post({'consent_acknowledged': True, 'answers': [{'question': self.q1.pk, 'numeric_value': 3}]})
+        self.assertTrue(Form.objects.get(pk=self.form.pk).is_locked)
+
+    def test_campaign_single_use_key(self):
+        org = Organisation.objects.create(name='Acme')
+        campaign = AssessmentCampaign.objects.create(
+            organisation=org, name='C', package_tier='full', status='active', group_labels=['Ops'], created_by=self.user)
+        campaign.forms.add(self.form)
+        key = AccessKey.objects.create(campaign=campaign, form=self.form, group_label='Ops', is_single_use=True)
+        url = f'/api/assessments/{key.key}/forms/{self.form.pk}/submit/'
+        body = {'consent_acknowledged': True, 'group_label': 'IGNORED',
+                'answers': [{'question': self.q1.pk, 'numeric_value': 3}]}
+        self.assertEqual(self.post(body, url).status_code, 201)
+        sub = Submission.objects.get()
+        self.assertEqual((sub.campaign_id, sub.group_label), (campaign.pk, 'Ops'))  # label comes from the key
+        key.refresh_from_db()
+        self.assertIsNotNone(key.used_at)
+        self.assertEqual(key.used_at.hour, 0)
+        self.assertEqual(self.post(body, url).status_code, 403)  # used
+        self.assertEqual(Submission.objects.count(), 1)
+
+    def test_closed_campaign_key_is_refused(self):
+        org = Organisation.objects.create(name='Acme')
+        campaign = AssessmentCampaign.objects.create(organisation=org, name='C', package_tier='full', status='closed', created_by=self.user)
+        campaign.forms.add(self.form)
+        key = AccessKey.objects.create(campaign=campaign, form=self.form, is_single_use=True)
+        r = self.client.get(f'/api/assessments/{key.key}/')
+        self.assertEqual(r.json()['forms'], [])
+        self.assertEqual(self.post({'consent_acknowledged': True, 'answers': []}, f'/api/assessments/{key.key}/forms/{self.form.pk}/submit/').status_code, 404)
+
+    def test_throttle(self):
+        from rest_framework.throttling import SimpleRateThrottle
+        SimpleRateThrottle.THROTTLE_RATES = {**SimpleRateThrottle.THROTTLE_RATES, 'assessment_submit': '2/hour'}
+        try:
+            codes = [self.post({'consent_acknowledged': False, 'answers': []}).status_code for _ in range(3)]
+        finally:
+            SimpleRateThrottle.THROTTLE_RATES = {**SimpleRateThrottle.THROTTLE_RATES, 'assessment_submit': '20/hour'}
+        self.assertEqual(codes, [400, 400, 429])
+
+
+class ScenarioLabTests(TestCase):
+    def setUp(self):
+        from django.core.management import call_command
+        User.objects.create_user('a@example.com', 'pw', name='A', role='admin')
+        call_command('seed_efiova', verbosity=0)
+
+    def test_labs_seeded(self):
+        labs = Form.objects.filter(instrument_code__startswith='EILL-LAB')
+        self.assertEqual(sorted(f.instrument_code for f in labs), ['EILL-LAB-A', 'EILL-LAB-B'])
+        for lab in labs:
+            self.assertEqual((lab.form_group, lab.scale_type, lab.type, lab.is_attributable), ('executives', 'open_text', 'sub', True))
+            qs = list(lab.questions.order_by('order'))
+            self.assertEqual(len(qs), 7)
+            self.assertTrue(all(q.question_type == 'long_text' and not q.options.exists() for q in qs))
+            self.assertEqual([q.required for q in qs], [True] * 6 + [False])
+        self.assertIn('Capacity Collision', Form.objects.get(instrument_code='EILL-LAB-A').title)
+
+    def test_lab_submission_roundtrip_and_no_aggregation(self):
+        lab = Form.objects.get(instrument_code='EILL-LAB-A')
+        key = AccessKey.objects.create(company_name='Execs')
+        key.forms.set([lab])
+        answers = [{'question': q.pk, 'answer_text': f'answer {q.order}'} for q in lab.questions.all() if q.required]
+        r = self.client.post(f'/api/assessments/{key.key}/forms/{lab.pk}/submit/',
+                             {'consent_acknowledged': True, 'answers': answers}, content_type='application/json',
+                             HTTP_HOST='localhost')
+        self.assertEqual(r.status_code, 201, r.content)
+        self.assertEqual(Answer.objects.filter(submission__form=lab).count(), 6)
+
+    def test_seed_is_idempotent(self):
+        from django.core.management import call_command
+        from io import StringIO
+        out = StringIO()
+        call_command('seed_efiova', stdout=out)
+        self.assertIn('0 created, 0 updated, 16 unchanged', out.getvalue())
+
+
+class SubmissionAdminAnswersTests(EfiovaModelTestBase):
+    def test_submission_page_lists_all_answers_in_order(self):
+        form, q1 = self.make_form('EPA', order=101)
+        q2 = Question.objects.create(form=form, question_text='Why? <b>x</b>', question_type='long_text', item_number=2, order=2)
+        sub = Submission.objects.create(form=form)
+        Answer.objects.create(submission=sub, question=q2, answer_text='line one\nline two')
+        Answer.objects.create(submission=sub, question=q1, answer_text='Agree', numeric_value=4)
+        admin_user = User.objects.create_superuser('root@example.com', 'pw', name='Root')
+        self.client.force_login(admin_user)
+        r = self.client.get(f'/admin/forms/submission/{sub.pk}/change/', HTTP_HOST='localhost')
+        self.assertEqual(r.status_code, 200)
+        html = r.content.decode()
+        self.assertLess(html.index('Q1'), html.index('Why?'))       # question order, not insertion order
+        self.assertIn('line one\nline two', html)
+        self.assertIn('Why? &lt;b&gt;x&lt;/b&gt;', html)             # escaped
+        self.assertNotIn('add-row', html)                            # read-only inline: no add button
+        listing = self.client.get('/admin/forms/submission/', HTTP_HOST='localhost')
+        self.assertEqual(listing.status_code, 200)
+
+
+class KeyAttributionTests(RespondentApiTests):
+    """Submissions record which key they came from, except a single-use key on an anonymous form."""
+
+    def body(self):
+        return {'consent_acknowledged': True, 'answers': [{'question': self.q1.pk, 'numeric_value': 3}]}
+
+    def test_shared_key_is_linked_even_on_anonymous_form(self):
+        self.assertEqual(self.post(self.body()).status_code, 201)
+        self.assertEqual(Submission.objects.get().access_key_id, self.key.pk)
+
+    def test_single_use_key_not_linked_on_anonymous_form(self):
+        org = Organisation.objects.create(name='Acme')
+        campaign = AssessmentCampaign.objects.create(
+            organisation=org, name='C', package_tier='full', status='active', group_labels=['Ops'], created_by=self.user)
+        campaign.forms.add(self.form)
+        key = AccessKey.objects.create(campaign=campaign, form=self.form, group_label='Ops', is_single_use=True)
+        r = self.post(self.body(), f'/api/assessments/{key.key}/forms/{self.form.pk}/submit/')
+        self.assertEqual(r.status_code, 201)
+        sub = Submission.objects.get()
+        self.assertIsNone(sub.access_key)                                   # not linked to the person's key
+        self.assertEqual((sub.campaign_id, sub.group_label), (campaign.pk, 'Ops'))  # but campaign + group are known
+
+    def test_single_use_key_is_linked_on_attributable_form(self):
+        Form.objects.filter(pk=self.form.pk).update(is_attributable=True)
+        org = Organisation.objects.create(name='Acme')
+        campaign = AssessmentCampaign.objects.create(
+            organisation=org, name='C', package_tier='full', status='active', created_by=self.user)
+        campaign.forms.add(self.form)
+        key = AccessKey.objects.create(campaign=campaign, form=self.form, is_single_use=True)
+        self.post(self.body(), f'/api/assessments/{key.key}/forms/{self.form.pk}/submit/')
+        self.assertEqual(Submission.objects.get().access_key_id, key.pk)
+
+    def test_key_is_never_exposed_by_public_apis_and_survives_no_delete(self):
+        self.post(self.body())
+        self.assertNotIn('access_key', self.client.get('/api/submissions/', HTTP_HOST='localhost').content.decode())
+        self.key.delete()
+        self.assertIsNone(Submission.objects.get().access_key)  # deleting a key never deletes responses
+
+
+class SubmissionKeyAdminFilterTests(TestCase):
+    def test_filter_search_and_link_by_access_key(self):
+        user = User.objects.create_user('a@example.com', 'pw', name='A', role='admin')
+        form = Form.objects.create(title='F', form_type='assessment', type='sub', instrument_code='EPA', version='2.1',
+                                   scale_type='agreement', created_by=user)
+        k1 = AccessKey.objects.create(company_name='Alpha Group')
+        k2 = AccessKey.objects.create(company_name='Beta Group')
+        AccessKey.objects.create(company_name='Unused Group')
+        s1 = Submission.objects.create(form=form, access_key=k1)
+        Submission.objects.create(form=form, access_key=k2)
+        root = User.objects.create_superuser('root@example.com', 'pw', name='Root')
+        self.client.force_login(root)
+        get = lambda q='': self.client.get('/admin/forms/submission/' + q, HTTP_HOST='localhost')
+
+        by_filter = get(f'?access_key__id__exact={k1.pk}')
+        self.assertEqual([o.pk for o in by_filter.context['cl'].result_list], [s1.pk])
+        for term in ('Alpha', str(k1.key), str(k1.key)[:8]):
+            self.assertEqual([o.pk for o in get(f'?q={term}').context['cl'].result_list], [s1.pk], term)
+        self.assertEqual([o.pk for o in get('?access_key__id__exact=none').context['cl'].result_list], [])
+        self.assertEqual(get('?access_key__id__exact=any').context['cl'].result_list.count(), 2)
+        sidebar = get().content.decode()
+        self.assertIn('Alpha Group', sidebar)
+        self.assertNotIn('Unused Group', sidebar)   # filter lists only keys that have submissions
+
+        keys_page = self.client.get('/admin/forms/accesskey/', HTTP_HOST='localhost').content.decode()
+        self.assertIn(f'?access_key__id__exact={k1.pk}', keys_page)
+
+
+class IntendedForTests(TestCase):
+    """intended_for lists the departments from the guide's cross-reference table, with their conditions."""
+
+    PLAIN = ['Operations', 'Finance and Accounting', 'Marketing and Communications', 'Sales and Business Development',
+             'IT and Technology']
+
+    def setUp(self):
+        from django.core.management import call_command
+        User.objects.create_user('a@example.com', 'pw', name='A', role='admin')
+        call_command('seed_efiova', verbosity=0)
+
+    def form(self, code, type_='pilot'):
+        return Form.objects.get(instrument_code=code, type=type_)
+
+    def test_only_the_ten_departments_exist(self):
+        from .models import Role
+        self.assertEqual(list(Role.objects.values_list('name', flat=True)),
+                         ['HR'] + self.PLAIN + ['Legal and Compliance', 'Customer Service', 'Administration',
+                                                'Procurement and Supply'])
+
+    def test_each_instrument_matches_the_table(self):
+        epa = ['HR'] + self.PLAIN + ['Legal and Compliance', 'Customer Service', 'Administration', 'Procurement and Supply']
+        eill = [f'{d} (exec only)' for d in ['HR'] + self.PLAIN + ['Legal and Compliance']]
+        for type_ in ('pilot', 'sub'):
+            self.assertEqual(self.form('EPA', type_).intended_for_labels, epa)
+            self.assertEqual(self.form('EILL', type_).intended_for_labels, eill)
+            self.assertEqual(self.form('WDAI', type_).intended_for_labels,
+                             ['HR (process-linked)'] + self.PLAIN + [
+                                 'Legal and Compliance (only if process-linked)', 'Customer Service',
+                                 'Administration (only if process-linked)', 'Procurement and Supply'])
+        self.assertIn('Procurement and Supply (via "other functions")', self.form('CRI').intended_for_labels)
+        self.assertIn('HR (owners)', self.form('CPDA').intended_for_labels)
+        self.assertIn('HR (selected)', self.form('ESS').intended_for_labels)
+        for lab in ('EILL-LAB-A', 'EILL-LAB-B'):
+            self.assertEqual(Form.objects.get(instrument_code=lab).intended_for_labels, eill)
+
+    def test_apis_return_the_list(self):
+        key = AccessKey.objects.create(company_name='x')
+        key.forms.set([self.form('EILL')])
+        expected = self.form('EILL').intended_for_labels
+        one = self.client.get(f'/api/assessments/{key.key}/', HTTP_HOST='localhost').json()['forms'][0]
+        self.assertEqual(one['intended_for'], expected)
+        listed = self.client.get('/api/forms/', HTTP_X_ACCESS_KEY=str(key.key), HTTP_HOST='localhost').json()
+        self.assertEqual(listed.get('results', listed)[0]['intended_for'], expected)
+
+    def test_seed_never_overwrites_what_was_chosen_in_the_admin(self):
+        from django.core.management import call_command
+        form = self.form('EPA')
+        Submission.objects.create(form=form)
+        form.audience.exclude(role__slug='hr').delete()
+        call_command('seed_efiova', verbosity=0)
+        self.assertEqual(form.intended_for_labels, ['HR'])
+
+    def test_seed_rejects_bad_fixture_values(self):
+        from .management.commands.seed_efiova import audience_problems
+        hr = {'department': 'hr', 'condition': ''}
+        self.assertEqual(audience_problems({'intended_for': [hr]}), [])
+        self.assertTrue(audience_problems({'intended_for': []}))
+        self.assertTrue(audience_problems({'intended_for': [hr, hr]}))
+        self.assertTrue(audience_problems({'intended_for': [{'department': 'nope'}]}))
+
+    def test_department_in_use_cannot_be_deleted(self):
+        from django.core.exceptions import ValidationError
+        from django.db.models import ProtectedError
+        from .models import Role
+        with self.assertRaises((ValidationError, ProtectedError)), transaction.atomic():
+            Role.objects.get(slug='hr').delete()
+
+    def test_admin_pages_render(self):
+        root = User.objects.create_superuser('root@example.com', 'pw', name='Root')
+        self.client.force_login(root)
+        for url in (f'/admin/forms/form/{self.form("ESS").pk}/change/', '/admin/forms/form/', '/admin/forms/role/'):
+            self.assertEqual(self.client.get(url, HTTP_HOST='localhost').status_code, 200, url)
+
+
+class KeyDepartmentTests(TestCase):
+    """One department per key: intended_for is narrowed to it, and forms that don't apply are refused or hidden."""
+
+    def setUp(self):
+        from django.core.management import call_command
+        from .models import Role
+        self.admin = User.objects.create_user('a@example.com', 'pw', name='A', role='admin')
+        call_command('seed_efiova', verbosity=0)
+        self.client.defaults['HTTP_HOST'] = 'localhost'
+        self.hr = Role.objects.get(slug='hr')
+        self.cs = Role.objects.get(slug='customer-service')
+        self.wdai = Form.objects.get(instrument_code='WDAI', type='pilot')
+        self.eill = Form.objects.get(instrument_code='EILL', type='pilot')
+
+    def key(self, department, forms=(), **kwargs):
+        key = AccessKey.objects.create(department=department, **kwargs)
+        key.forms.set(forms)
+        return key
+
+    def listed(self, response):
+        data = response.json()
+        return data.get('results', data.get('forms', data)) if isinstance(data, dict) else data
+
+    def test_every_endpoint_returns_only_the_keys_department(self):
+        key = self.key(self.hr, [self.wdai])
+        expected = ['HR (process-linked)']
+        base = f'/api/assessments/{key.key}/'
+        body = self.client.get(base).json()
+        self.assertEqual((body['department'], body['forms'][0]['intended_for']), ('HR', expected))
+        self.assertEqual(self.client.get(f'{base}forms/{self.wdai.pk}/').json()['intended_for'], expected)
+        for url in ('/api/forms/', '/api/forms/by_type/?type=pilot'):
+            self.assertEqual(self.listed(self.client.get(url, HTTP_X_ACCESS_KEY=str(key.key)))[0]['intended_for'], expected)
+        one = self.client.get(f'/api/forms/{self.wdai.pk}/', HTTP_X_ACCESS_KEY=str(key.key)).json()
+        self.assertEqual(one['intended_for'], expected)
+
+    def test_company_name_is_on_every_form(self):
+        key = self.key(self.hr, [self.wdai], company_name='Acme Ltd')
+        base = f'/api/assessments/{key.key}/'
+        header = {'HTTP_X_ACCESS_KEY': str(key.key)}
+        seen = [self.client.get(base).json()['forms'][0], self.client.get(f'{base}forms/{self.wdai.pk}/').json(),
+                self.listed(self.client.get('/api/forms/', **header))[0],
+                self.client.get(f'/api/forms/{self.wdai.pk}/', **header).json(),
+                self.client.get('/api/forms/by_type/?type=pilot', **header).json()['forms'][0]]
+        self.assertEqual([f['company_name'] for f in seen], ['Acme Ltd'] * 5)
+
+    def test_non_applicable_forms_are_hidden(self):
+        key = self.key(self.cs, has_pilot_access=True, has_sub_access=True)
+        codes = {f['instrument_code'] for f in self.client.get(f'/api/assessments/{key.key}/').json()['forms']}
+        self.assertEqual(codes, {'EPA', 'WDAI', 'OCEI', 'CRI', 'CPDA', 'ESS'})
+        assigned = self.key(self.cs, [self.eill])   # forced in behind validation
+        self.assertEqual(self.client.get(f'/api/assessments/{assigned.key}/').json()['forms'], [])
+        self.assertEqual(self.client.get(f'/api/assessments/{assigned.key}/forms/{self.eill.pk}/').status_code, 404)
+
+    def test_key_without_department_is_unchanged(self):
+        key = self.key(None, [self.wdai])
+        body = self.client.get(f'/api/assessments/{key.key}/').json()
+        self.assertIsNone(body['department'])
+        self.assertEqual(len(body['forms'][0]['intended_for']), 10)
+
+    def test_apis_create_and_reject(self):
+        from rest_framework.test import APIClient
+        api = APIClient(HTTP_HOST='localhost')
+        api.force_authenticate(self.admin)
+        for url in ('/api/admin/access-keys/generate_key/', '/api/access-keys/generate/'):
+            good = api.post(url, {'company_name': 'x', 'department': 'hr', 'form_ids': [self.wdai.pk]}, format='json')
+            self.assertEqual((good.status_code, good.json()['department']), (201, 'hr'), url)
+            for data in ({'department': 'customer-service', 'form_ids': [self.eill.pk]}, {'department': 'nope'}):
+                bad = api.post(url, {'company_name': 'x', **data}, format='json')
+                self.assertEqual(bad.status_code, 400, (url, data))
+        key = self.key(self.cs, [self.wdai])
+        url = f'/api/admin/access-keys/{key.pk}/'
+        self.assertEqual(api.patch(url + 'assign_forms/', {'form_ids': [self.eill.pk]}, format='json').status_code, 400)
+        self.assertEqual(api.patch(url, {'forms': [self.eill.pk]}, format='json').status_code, 400)
+        self.assertEqual(api.patch(url, {'department': 'hr', 'forms': [self.eill.pk]}, format='json').status_code, 200)
+
+    def test_admin_rejects_mismatch_and_protects_department(self):
+        from django.core.exceptions import ValidationError
+        from django.db.models import ProtectedError
+        from .admin import AccessKeyAdminForm
+        from .models import Organisation
+        org = Organisation.objects.create(name='Org')
+        data = {'organisation': org.pk, 'department': self.cs.pk, 'forms': [self.eill.pk], 'is_active': True}
+        self.assertIn('forms', AccessKeyAdminForm(data).errors)
+        self.assertTrue(AccessKeyAdminForm({**data, 'forms': [self.wdai.pk]}).is_valid())
+        self.key(self.cs)
+        self.cs.audience.all().delete()
+        with self.assertRaises((ValidationError, ProtectedError)), transaction.atomic():
+            self.cs.delete()
+        root = User.objects.create_superuser('root@example.com', 'pw', name='Root')
+        self.client.force_login(root)
+        for url in ('/admin/forms/accesskey/', '/admin/forms/accesskey/add/'):
+            self.assertEqual(self.client.get(url).status_code, 200, url)
+
+    def test_shared_key_can_submit_repeatedly_single_use_only_once(self):
+        epa = Form.objects.get(instrument_code='EPA', type='pilot')
+        body = {'consent_acknowledged': True, 'answers': [
+            {'question': q.pk, 'option': q.options.first().pk} for q in epa.questions.all()]}
+        for single, statuses in ((False, [201, 201, 201]), (True, [201, 403, 403])):
+            key = self.key(self.hr, [epa], is_single_use=single)
+            url = f'/api/assessments/{key.key}/forms/{epa.pk}/submit/'
+            self.assertEqual([self.client.post(url, body, content_type='application/json').status_code for _ in range(3)], statuses)
+
+
+class CampaignKeyTrickleDownTests(TestCase):
+    """A campaign key takes company, tier and forms from its campaign, and is shared by many people."""
+
+    def setUp(self):
+        from django.core.cache import cache
+        from django.core.management import call_command
+        from .models import AssessmentCampaign, Organisation, Role
+        cache.clear()
+        User.objects.create_user('a@example.com', 'pw', name='A', role='admin')
+        call_command('seed_efiova', verbosity=0)
+        self.client.defaults['HTTP_HOST'] = 'localhost'
+        self.org = Organisation.objects.create(name='Acme')
+        self.epa, self.wdai, self.eill = [Form.objects.get(instrument_code=c, type='pilot') for c in ('EPA', 'WDAI', 'EILL')]
+        self.campaign = AssessmentCampaign.objects.create(
+            organisation=self.org, name='March', package_tier='pilot', status='active')
+        self.campaign.forms.set([self.epa, self.wdai, self.eill])
+        self.cs = Role.objects.get(slug='customer-service')
+
+    def codes(self, key):
+        return [f['instrument_code'] for f in self.client.get(f'/api/assessments/{key.key}/').json()['forms']]
+
+    def test_everything_comes_from_the_campaign(self):
+        key = AccessKey.objects.create(campaign=self.campaign, department=self.cs)
+        self.assertEqual((key.company_name, key.organisation, key.group_label, key.has_pilot_access, key.is_single_use),
+                         ('Acme', self.org, 'Customer Service', True, False))
+        self.assertEqual(self.codes(key), ['EPA', 'WDAI'])        # EILL is n/a for Customer Service
+        listed = self.client.get('/api/forms/', HTTP_X_ACCESS_KEY=str(key.key)).json()
+        self.assertEqual(len(listed.get('results', listed)), 2)
+        self.campaign.forms.remove(self.wdai)                     # later campaign edits flow through
+        self.assertEqual(self.codes(key), ['EPA'])
+        self.campaign.status = 'closed'
+        self.campaign.save()
+        self.assertEqual(self.codes(key), [])
+
+    def test_keys_in_one_campaign_can_open_different_forms(self):
+        from rest_framework.test import APIClient
+        one = AccessKey.objects.create(campaign=self.campaign)
+        one.forms.set([self.epa])
+        two = AccessKey.objects.create(campaign=self.campaign)
+        two.forms.set([self.wdai, self.eill])
+        self.assertEqual((self.codes(one), self.codes(two)), (['EPA'], ['WDAI', 'EILL']))
+        self.assertEqual(self.client.get(f'/api/assessments/{one.key}/forms/{self.wdai.pk}/').status_code, 404)
+        api = APIClient(HTTP_HOST='localhost')
+        api.force_authenticate(User.objects.get(email='a@example.com'))
+        url = f'/api/campaigns/{self.campaign.pk}/access-keys/'
+        r = api.post(url, {'form_ids': [self.wdai.pk]}, format='json')
+        self.assertEqual(self.codes(AccessKey.objects.get(key=r.json()['keys'][0])), ['WDAI'])
+        outside = Form.objects.get(instrument_code='CRI', type='pilot')
+        self.assertEqual(api.post(url, {'form_ids': [outside.pk]}, format='json').status_code, 400)
+
+    def test_many_people_many_forms_one_key(self):
+        key = AccessKey.objects.create(campaign=self.campaign, department=self.cs)
+        for form in (self.epa, self.wdai):
+            body = {'consent_acknowledged': True, 'answers': [
+                {'question': q.pk, 'option': q.options.first().pk} for q in form.questions.all()]}
+            for _ in range(15):                                   # more than the old 20-per-hour cap in total
+                r = self.client.post(f'/api/assessments/{key.key}/forms/{form.pk}/submit/', body, content_type='application/json')
+                self.assertEqual(r.status_code, 201)
+        self.assertEqual(Submission.objects.filter(campaign=self.campaign, group_label='Customer Service',
+                                                   submitted_by__isnull=True).count(), 30)
+
+    def test_bulk_api_creates_shared_department_keys(self):
+        from rest_framework.test import APIClient
+        api = APIClient(HTTP_HOST='localhost')
+        api.force_authenticate(User.objects.get(email='a@example.com'))
+        r = api.post(f'/api/campaigns/{self.campaign.pk}/access-keys/', {'department': 'hr'}, format='json')
+        self.assertEqual(r.status_code, 201, r.content)
+        key = AccessKey.objects.get(key=r.json()['keys'][0])
+        self.assertEqual((key.is_single_use, key.form, key.group_label, key.company_name), (False, None, 'HR', 'Acme'))
+
+    def test_admin_company_dropdown_and_rules(self):
+        from .admin import AccessKeyAdminForm
+        self.assertIn('organisation', AccessKeyAdminForm({'is_active': True}).errors)
+        self.assertTrue(AccessKeyAdminForm({'organisation': self.org.pk}).is_valid())
+        self.assertTrue(AccessKeyAdminForm({'campaign': self.campaign.pk}).is_valid())
+        self.assertTrue(AccessKeyAdminForm({'campaign': self.campaign.pk, 'forms': [self.epa.pk]}).is_valid())
+        outside = Form.objects.get(instrument_code='CRI', type='pilot')
+        self.assertIn('forms', AccessKeyAdminForm({'campaign': self.campaign.pk, 'forms': [outside.pk]}).errors)
+        self.client.force_login(User.objects.create_superuser('root@example.com', 'pw', name='Root'))
+        key = AccessKey.objects.create(campaign=self.campaign)
+        for url in ('/admin/forms/accesskey/add/', f'/admin/forms/accesskey/{key.pk}/change/',
+                    f'/admin/forms/assessmentcampaign/{self.campaign.pk}/change/'):
+            self.assertEqual(self.client.get(url).status_code, 200, url)
+
+
+class SubmissionExcelExportTests(EfiovaModelTestBase):
+    def setUp(self):
+        super().setUp()
+        self.epa, self.question = self.make_form('EPA', order=101)
+        self.key = AccessKey.objects.create(company_name='Acme')
+        self.sub = Submission.objects.create(form=self.epa, access_key=self.key, group_label='HR')
+        Answer.objects.create(submission=self.sub, question=self.question, answer_text='=1+1', numeric_value=4, score=4)
+        Submission.objects.create(form=self.epa, group_label='Operations')
+        self.root = User.objects.create_superuser('root@example.com', 'pw', name='Root')
+        self.client.force_login(self.root)
+        self.client.defaults['HTTP_HOST'] = 'localhost'
+
+    def book(self, response):
+        import io
+        from openpyxl import load_workbook
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('.xlsx', response['Content-Disposition'])
+        return load_workbook(io.BytesIO(response.content))
+
+    def rows(self, response, sheet='Answers'):
+        values = [list(r) for r in self.book(response)[sheet].iter_rows(values_only=True)]
+        return [dict(zip(values[0], row)) for row in values[1:]]
+
+    def test_answers_have_text_and_number_and_no_full_key(self):
+        response = self.client.get('/admin/forms/submission/export/')
+        row = self.rows(response)[0]
+        self.assertEqual((row['Answer'], row['Numeric value'], row['Company'], row['Department']), ('=1+1', 4, 'Acme', 'HR'))
+        self.assertEqual(row['Access key'], str(self.key.key)[:8])
+        self.assertEqual(self.book(response)['Answers']['Q2'].data_type, 's')   # not run as a formula
+
+    def test_filters_apply_to_the_download(self):
+        url = '/admin/forms/submission/export/'
+        self.assertEqual(len(self.rows(self.client.get(url), 'Submissions')), 2)
+        for query in ('?department=HR', '?company=Acme', f'?access_key__id__exact={self.key.pk}'):
+            self.assertEqual(len(self.rows(self.client.get(url + query), 'Submissions')), 1, query)
+        self.assertEqual(self.rows(self.client.get(url + '?from=2999-01-01'), 'Submissions'), [])
+        self.assertEqual(len(self.rows(self.client.get(url + '?to=2999-01-01'), 'Submissions')), 2)
+
+    def test_action_and_list_page(self):
+        response = self.client.post('/admin/forms/submission/', {'action': 'download_excel', '_selected_action': [self.sub.pk]})
+        self.assertEqual(len(self.rows(response, 'Submissions')), 1)
+        html = self.client.get('/admin/forms/submission/?from=2000-01-01&department=HR').content.decode()
+        self.assertIn('export/?', html)
+        self.assertIn('name="from"', html)
+
+    def test_needs_permission(self):
+        staff = User.objects.create_user('s@example.com', 'pw', name='S', role='staff')
+        staff.is_staff = True
+        staff.save()
+        self.client.force_login(staff)
+        self.assertEqual(self.client.get('/admin/forms/submission/export/').status_code, 403)

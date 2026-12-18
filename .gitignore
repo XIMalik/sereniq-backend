@@ -72,3 +72,5 @@ wheels/
 
 # large archives
 *.tar
+
+sereniq_local_*.sql

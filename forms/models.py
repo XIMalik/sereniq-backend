@@ -8,6 +8,8 @@ from django.utils import timezone
 import uuid
 from datetime import datetime
 
+from django.utils.text import slugify
+
 
 class FormLockedError(ValidationError):
     """Raised when an attempt is made to change an EFIOVA form that already has submissions."""
@@ -22,6 +24,34 @@ class Organisation(models.Model):
 
     class Meta:
         ordering = ['name']
+
+
+class Role(models.Model):
+    """A department that forms are intended for. Edit or add them in the admin; deactivate rather than delete."""
+    name = models.CharField(max_length=100, unique=True)
+    # Stable identifier used by the API and fixtures. Set once on creation, so renaming never changes it.
+    slug = models.SlugField(max_length=120, unique=True, editable=False)
+    order = models.PositiveIntegerField(default=100, help_text='Position in the intended_for list.')
+    is_active = models.BooleanField(
+        default=True,
+        help_text='Untick to stop offering this department without removing it from forms that already use it.')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['order', 'name']
+        verbose_name = 'department'
+
+    def __str__(self):
+        return self.name
+
+    def save(self, *args, **kwargs):
+        if not self.slug:
+            base = slugify(self.name)[:110] or 'role'
+            slug, n = base, 2
+            while Role.objects.filter(slug=slug).exists():
+                slug, n = f'{base}-{n}', n + 1
+            self.slug = slug
+        super().save(*args, **kwargs)
 
 
 class Form(models.Model):
@@ -45,6 +75,8 @@ class Form(models.Model):
         ('CPDA', 'Capacity-Performance Dynamics Assessment'),
         ('EILL', 'Executive Operating System Assessment'),
         ('ESS', 'Workforce Connection Survey'),
+        ('EILL-LAB-A', 'EILL Scenario Lab A'),
+        ('EILL-LAB-B', 'EILL Scenario Lab B'),
     ]
 
     RESPONDENT_ROLE_CHOICES = [
@@ -55,9 +87,18 @@ class Form(models.Model):
         ('invited_employee', 'Invited employee'),
     ]
 
+    FORM_GROUP_CHOICES = [
+        ('employees', 'Employees'),
+        ('visibility_staff', 'Employees or managers with visibility'),
+        ('process_owners', 'Process owners / operations leads'),
+        ('executives', 'Executives / senior operating leaders'),
+        ('invited_employees', 'Invited employees'),
+    ]
+
     SCALE_CHOICES = [
         ('agreement', 'Agreement'),
         ('frequency', 'Frequency'),
+        ('open_text', 'Open text (not scored)'),
     ]
 
     NA_OPTION_CHOICES = [
@@ -91,6 +132,12 @@ class Form(models.Model):
     instrument_name = models.CharField(max_length=255, blank=True)
     version = models.CharField(max_length=20, blank=True)
     respondent_role = models.CharField(max_length=20, choices=RESPONDENT_ROLE_CHOICES, blank=True)
+    # Who should answer this form. Used to bundle forms for an access key; not part of the frozen instrument wording.
+    form_group = models.CharField(max_length=30, choices=FORM_GROUP_CHOICES, blank=True, db_index=True)
+    # Which departments this form is for, each with an optional condition (FormAudience).
+    # allocation_guidance is the guide's wording. Both are descriptive, so neither is frozen.
+    intended_for = models.ManyToManyField('Role', through='FormAudience', blank=True, related_name='forms')
+    allocation_guidance = models.TextField(blank=True)
     reference_period = models.TextField(blank=True)
     instructions = models.TextField(blank=True)
     privacy_notice = models.TextField(blank=True)
@@ -119,6 +166,16 @@ class Form(models.Model):
     def is_locked(self):
         """EFIOVA forms with submissions are immutable; changes need a new version."""
         return self.is_efiova and self.has_submissions()
+
+    def labels_for(self, department_id=None):
+        """intended_for as the APIs return it, narrowed to one department when the access key has one."""
+        rows = sorted(self.audience.all(), key=lambda a: (a.role.order, a.role.name))
+        return [a.label for a in rows if department_id is None or a.role_id == department_id]
+
+    @property
+    def intended_for_labels(self):
+        """e.g. ['HR (process-linked)', 'Operations']."""
+        return self.labels_for()
 
     def save(self, *args, **kwargs):
         if self.pk and self.is_locked:
@@ -187,7 +244,6 @@ class Question(models.Model):
     class Meta:
         ordering = ['order']
 
-
 class QuestionOption(models.Model):
     question = models.ForeignKey(Question, on_delete=models.CASCADE, related_name='options')
     value = models.CharField(max_length=255)
@@ -214,7 +270,6 @@ class QuestionOption(models.Model):
                 name='option_na_has_no_numeric_value',
             ),
         ]
-
 
 class AssessmentCampaign(models.Model):
     """One run of EFIOVA instruments for one client organisation."""
@@ -277,6 +332,31 @@ class AssessmentCampaign(models.Model):
     class Meta:
         ordering = ['-created_at']
 
+def forms_for_department(queryset, department):
+    """Drop forms that list departments but not this one. Forms that list none are not restricted."""
+    listed = FormAudience.objects.values('form_id')
+    matching = FormAudience.objects.filter(role=department).values('form_id')
+    return queryset.exclude(pk__in=listed.exclude(form_id__in=matching))
+
+
+def department_mismatch(forms, department):
+    """An error message naming the forms that don't apply to the department, or None."""
+    if not department or not forms:
+        return None
+    ids = [f.pk for f in forms]
+    allowed = set(forms_for_department(Form.objects.filter(pk__in=ids), department).values_list('pk', flat=True))
+    bad = sorted(f.title for f in forms if f.pk not in allowed)
+    return f'Not applicable to {department.name}: {", ".join(bad)}.' if bad else None
+
+
+def campaign_mismatch(forms, campaign):
+    """An error message naming the forms that are not part of the campaign, or None."""
+    if not campaign or not forms:
+        return None
+    allowed = set(campaign.forms.values_list('pk', flat=True))
+    bad = sorted(f.title for f in forms if f.pk not in allowed)
+    return f'Not part of the campaign "{campaign.name}": {", ".join(bad)}.' if bad else None
+
 
 class AccessKey(models.Model):
     key = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
@@ -291,7 +371,13 @@ class AccessKey(models.Model):
     campaign = models.ForeignKey(AssessmentCampaign, on_delete=models.CASCADE, null=True, blank=True, related_name='access_keys')
     form = models.ForeignKey(Form, on_delete=models.CASCADE, null=True, blank=True, related_name='access_keys')
     group_label = models.CharField(max_length=100, blank=True)
+    # Custom set of forms this key opens. Empty = legacy behaviour (all forms of the tier flags above).
+    forms = models.ManyToManyField(Form, blank=True, related_name='assigned_keys')
     is_single_use = models.BooleanField(default=False)
+    # The company the key was issued to. company_name is copied from it (older keys only have the typed name).
+    organisation = models.ForeignKey(Organisation, on_delete=models.PROTECT, null=True, blank=True, related_name='access_keys')
+    # The one department this key is for. Narrows intended_for and hides forms that don't apply to it.
+    department = models.ForeignKey('Role', on_delete=models.PROTECT, null=True, blank=True, related_name='access_keys')
     # Deliberately never linked to a Submission. For non-attributable forms it is set to midnight
     # of the day of use so it cannot be matched to a submission timestamp.
     used_at = models.DateTimeField(null=True, blank=True)
@@ -301,13 +387,32 @@ class AccessKey(models.Model):
 
     def clean(self):
         super().clean()
+        if self.department_id and self.form_id:
+            problem = department_mismatch([self.form], self.department)
+            if problem:
+                raise ValidationError({'form': problem})
         if self.campaign_id:
-            if not self.form_id:
-                raise ValidationError({'form': 'Campaign keys must be tied to a form.'})
-            if not self.campaign.forms.filter(pk=self.form_id).exists():
+            # form is optional: blank means every form in the campaign
+            if self.form_id and not self.campaign.forms.filter(pk=self.form_id).exists():
                 raise ValidationError({'form': 'This form is not part of the campaign.'})
-            if self.group_label and self.group_label not in self.campaign.group_labels:
+            if self.group_label and not self.department_id and self.group_label not in self.campaign.group_labels:
                 raise ValidationError({'group_label': 'Not one of the campaign\'s group labels.'})
+
+    def sync_from_links(self):
+        """Company and tier trickle down from the campaign; the group label is the department."""
+        if self.campaign_id:
+            self.organisation = self.campaign.organisation
+            self.has_pilot_access = self.campaign.package_tier == 'pilot'
+            self.has_sub_access = self.campaign.package_tier == 'full'
+        if self.organisation_id:
+            self.company_name = self.organisation.name
+        if self.department_id:
+            self.group_label = self.department.name
+
+    def save(self, *args, **kwargs):
+        if not kwargs.get('update_fields'):
+            self.sync_from_links()
+        super().save(*args, **kwargs)
 
     def is_valid(self):
         """Check if the access key is valid and not expired"""
@@ -322,7 +427,6 @@ class AccessKey(models.Model):
     class Meta:
         ordering = ['-created_at']
 
-
 class Submission(models.Model):
     form = models.ForeignKey(Form, on_delete=models.CASCADE, related_name='submissions')
     submitted_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='submissions')
@@ -331,7 +435,10 @@ class Submission(models.Model):
     normalized_score = models.FloatField(null=True, blank=True)
     category = models.CharField(max_length=100, blank=True)
 
-    # EFIOVA fields. There is intentionally no access-key, IP or user-agent field on this model.
+    # EFIOVA fields. There is intentionally no IP or user-agent field on this model.
+    # access_key is set only where it cannot identify an individual respondent: a shared (reusable) key, or any
+    # key on an attributable form. A single-use key on an anonymous instrument is never recorded. Admin-only.
+    access_key = models.ForeignKey(AccessKey, on_delete=models.SET_NULL, null=True, blank=True, related_name='submissions')
     campaign = models.ForeignKey(AssessmentCampaign, on_delete=models.PROTECT, null=True, blank=True, related_name='submissions')
     group_label = models.CharField(max_length=100, blank=True)
     process_name = models.CharField(max_length=255, blank=True, help_text='CPDA only.')
@@ -369,7 +476,6 @@ class Submission(models.Model):
     class Meta:
         ordering = ['-submitted_at']
 
-
 class Answer(models.Model):
     submission = models.ForeignKey(Submission, on_delete=models.CASCADE, related_name='answers')
     question = models.ForeignKey(Question, on_delete=models.CASCADE, related_name='answers')
@@ -394,7 +500,6 @@ class Answer(models.Model):
             ),
         ]
 
-
 def _assert_form_unlocked(form):
     if form.is_locked:
         raise FormLockedError(
@@ -402,16 +507,39 @@ def _assert_form_unlocked(form):
             'Create a new Form with a new version instead.'
         )
 
+class FormAudience(models.Model):
+    """One department a form is intended for, with the condition under which it applies (blank = no condition)."""
+    form = models.ForeignKey(Form, on_delete=models.CASCADE, related_name='audience')
+    role = models.ForeignKey(Role, on_delete=models.PROTECT, related_name='audience', verbose_name='department')
+    condition = models.CharField(max_length=100, blank=True, help_text='e.g. "process-linked" or "exec only".')
+
+    class Meta:
+        ordering = ['role__order', 'role__name']
+        constraints = [models.UniqueConstraint(fields=['form', 'role'], name='unique_form_department')]
+        verbose_name = 'intended for'
+        verbose_name_plural = 'intended for'
+
+    def __str__(self):
+        return self.label
+
+    @property
+    def label(self):
+        return f'{self.role.name} ({self.condition})' if self.condition else self.role.name
+
+
+@receiver(pre_delete, sender=Role)
+def _block_role_delete_while_in_use(sender, instance, **kwargs):
+    if instance.audience.exists() or instance.access_keys.exists():
+        raise ValidationError(f'Department "{instance}" is used by forms or access keys. Deactivate it instead.')
+
 
 @receiver(pre_delete, sender=Form)
 def _block_locked_form_delete(sender, instance, **kwargs):
     _assert_form_unlocked(instance)
 
-
 @receiver(pre_delete, sender=Question)
 def _block_locked_question_delete(sender, instance, **kwargs):
     _assert_form_unlocked(instance.form)
-
 
 @receiver(pre_delete, sender=QuestionOption)
 def _block_locked_option_delete(sender, instance, **kwargs):

@@ -3,9 +3,9 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from django.utils import timezone
 from datetime import timedelta
-from .models import AccessKey
+from .models import AccessKey, campaign_mismatch, department_mismatch
 from .serializers import AccessKeySerializer, AccessKeyAdminSerializer
-from .utils import generate_access_key
+from .utils import generate_access_key, resolve_forms, resolve_key_request, resolve_organisation
 from users.permissions import IsAdmin
 
 
@@ -60,20 +60,29 @@ class AccessKeyAdminViewSet(viewsets.ModelViewSet):
         has_sub_access = request.data.get('has_sub_access', False)
         expires_in_days = request.data.get('expires_in_days')
         
-        if not company_name:
+        if not company_name and not request.data.get('organisation'):
             return Response(
                 {'error': 'Company name is required'}, 
                 status=status.HTTP_400_BAD_REQUEST
             )
         
         try:
+            forms, department = resolve_key_request(request.data)
+            organisation = resolve_organisation(request.data.get('organisation'))
+        except ValueError as e:
+            return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
             access_key = generate_access_key(
                 company_name=company_name,
                 has_pilot_access=has_pilot_access,
                 has_sub_access=has_sub_access,
-                expires_in_days=expires_in_days
+                expires_in_days=expires_in_days,
+                forms=forms,
+                department=department,
+                organisation=organisation,
             )
-            
+
             return Response(
                 AccessKeySerializer(access_key).data, 
                 status=status.HTTP_201_CREATED
@@ -144,6 +153,20 @@ class AccessKeyAdminViewSet(viewsets.ModelViewSet):
             'has_sub_access': access_key.has_sub_access
         })
     
+    @action(detail=True, methods=['patch'])
+    def assign_forms(self, request, pk=None):
+        """Replace the set of forms a key opens. An empty set reverts the key to its pilot/sub tier flags."""
+        access_key = self.get_object()
+        try:
+            forms = resolve_forms(request.data.get('form_ids'), request.data.get('form_groups'), request.data.get('form_type'))
+        except ValueError as e:
+            return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        problem = campaign_mismatch(forms, access_key.campaign) or department_mismatch(forms, access_key.department)
+        if problem:
+            return Response({'error': problem}, status=status.HTTP_400_BAD_REQUEST)
+        access_key.forms.set(forms)
+        return Response({'message': 'Forms assigned', 'forms': sorted(f.id for f in forms)})
+
     @action(detail=False, methods=['get'])
     def stats(self, request):
         """Get access key statistics"""
@@ -226,15 +249,19 @@ class AccessKeyAdminViewSet(viewsets.ModelViewSet):
         for i, key_data in enumerate(keys_data):
             try:
                 company_name = key_data.get('company_name')
-                if not company_name:
+                if not company_name and not key_data.get('organisation'):
                     errors.append(f'Row {i+1}: Company name is required')
                     continue
                 
+                forms, department = resolve_key_request(key_data)
                 access_key = generate_access_key(
                     company_name=company_name,
                     has_pilot_access=key_data.get('has_pilot_access', True),
                     has_sub_access=key_data.get('has_sub_access', False),
-                    expires_in_days=key_data.get('expires_in_days')
+                    expires_in_days=key_data.get('expires_in_days'),
+                    forms=forms,
+                    department=department,
+                    organisation=resolve_organisation(key_data.get('organisation')),
                 )
                 created_keys.append(AccessKeySerializer(access_key).data)
                 

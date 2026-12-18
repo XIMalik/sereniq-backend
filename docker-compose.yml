@@ -1,8 +1,8 @@
 services:
   web:
     build: .
-    image: sereniq:v1
-    container_name: sereniq
+    image: srnq:v3
+    container_name: srnq-v3
     command: sh ./start.sh
     env_file: .env
     ports:

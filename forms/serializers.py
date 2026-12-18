@@ -1,5 +1,5 @@
 from rest_framework import serializers
-from .models import Form, Question, QuestionOption, Submission, Answer, AccessKey, Organisation, AssessmentCampaign
+from .models import Role, department_mismatch, campaign_mismatch, Form, Question, QuestionOption, Submission, Answer, AccessKey, Organisation, AssessmentCampaign
 from services.models import PilotRequest
 
 
@@ -24,14 +24,22 @@ class FormSerializer(serializers.ModelSerializer):
     accessible = serializers.SerializerMethodField()
     package_tier = serializers.CharField(read_only=True)
     is_locked = serializers.BooleanField(read_only=True)
+    intended_for = serializers.SerializerMethodField()
+    company_name = serializers.SerializerMethodField()
 
     class Meta:
         model = Form
         fields = ['id', 'title', 'description', 'form_type', 'type', 'code', 'min_score', 'max_score', 'order', 'created_by', 'created_at', 'questions', 'accessible',
-                  'instrument_code', 'instrument_name', 'version', 'package_tier', 'respondent_role', 'reference_period',
+                  'instrument_code', 'instrument_name', 'version', 'package_tier', 'respondent_role', 'form_group', 'intended_for', 'company_name', 'allocation_guidance', 'reference_period',
                   'instructions', 'privacy_notice', 'scale_type', 'na_option', 'is_attributable', 'is_locked']
         read_only_fields = ['id', 'created_at']
     
+    def get_intended_for(self, obj):
+        return obj.labels_for(self.context.get('department_id'))
+
+    def get_company_name(self, obj):
+        return self.context.get('company_name')
+
     def get_accessible(self, obj):
         # This will be set by the view based on access key
         return getattr(obj, '_accessible', True)
@@ -78,14 +86,33 @@ class QuestionCreateSerializer(serializers.ModelSerializer):
         return question
 
 
-class AccessKeySerializer(serializers.ModelSerializer):
+class KeyDepartmentMixin(serializers.Serializer):
+    """department by slug, checked against the key's forms."""
+    department = serializers.SlugRelatedField(
+        slug_field='slug', queryset=Role.objects.filter(is_active=True), allow_null=True, required=False)
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        current = self.instance
+        department = attrs.get('department', current.department if current else None)
+        forms = attrs.get('forms', list(current.forms.all()) if current else [])
+        problem = campaign_mismatch(forms, current.campaign if current else None)
+        if problem:
+            raise serializers.ValidationError({'forms': problem})
+        problem = department_mismatch(forms, department)
+        if problem:
+            raise serializers.ValidationError({'department': problem})
+        return attrs
+
+
+class AccessKeySerializer(KeyDepartmentMixin, serializers.ModelSerializer):
     class Meta:
         model = AccessKey
-        fields = ['key', 'has_pilot_access', 'has_sub_access', 'is_active', 'company_name', 'created_at', 'expires_at']
+        fields = ['key', 'has_pilot_access', 'has_sub_access', 'is_active', 'company_name', 'created_at', 'expires_at', 'forms', 'department', 'organisation']
         read_only_fields = ['key', 'created_at']
 
 
-class AccessKeyAdminSerializer(serializers.ModelSerializer):
+class AccessKeyAdminSerializer(KeyDepartmentMixin, serializers.ModelSerializer):
     is_expired = serializers.SerializerMethodField()
     expires_in_days = serializers.SerializerMethodField()
     access_level = serializers.SerializerMethodField()
@@ -96,7 +123,7 @@ class AccessKeyAdminSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'key', 'company_name', 'has_pilot_access', 'has_sub_access', 
             'is_active', 'created_at', 'expires_at', 'is_expired', 
-            'expires_in_days', 'access_level', 'status'
+            'expires_in_days', 'access_level', 'status', 'forms', 'department', 'organisation'
         ]
         read_only_fields = ['id', 'key', 'created_at', 'is_expired', 'expires_in_days', 'access_level', 'status']
     
@@ -197,21 +224,36 @@ class AssessmentCampaignSerializer(serializers.ModelSerializer):
                     raise serializers.ValidationError({'forms': 'Cannot remove a form that has submissions.'})
             if 'group_labels' in attrs:
                 used = set(instance.submissions.exclude(group_label='').values_list('group_label', flat=True))
-                if used - set(attrs['group_labels']):
+                if used - set(attrs['group_labels']) - set(Role.objects.values_list('name', flat=True)):
                     raise serializers.ValidationError({'group_labels': 'Cannot remove a label that has submissions.'})
         return attrs
 
 
 class BulkAccessKeySerializer(serializers.Serializer):
-    form = serializers.PrimaryKeyRelatedField(queryset=Form.objects.exclude(instrument_code=''))
-    count = serializers.IntegerField(min_value=1, max_value=500)
+    form = serializers.PrimaryKeyRelatedField(
+        queryset=Form.objects.exclude(instrument_code=''), required=False, allow_null=True, default=None)
+    department = serializers.SlugRelatedField(
+        slug_field='slug', queryset=Role.objects.filter(is_active=True), required=False, allow_null=True, default=None)
+    count = serializers.IntegerField(min_value=1, max_value=500, default=1)
+    form_ids = serializers.ListField(child=serializers.IntegerField(), required=False, default=list)
     group_label = serializers.CharField(required=False, allow_blank=True, default='')
     expires_in_days = serializers.IntegerField(required=False, min_value=1, allow_null=True, default=None)
 
     def validate(self, attrs):
         campaign = self.context['campaign']
-        if not campaign.forms.filter(pk=attrs['form'].pk).exists():
+        chosen = list(Form.objects.filter(pk__in=attrs['form_ids']))
+        if len(chosen) != len(set(attrs['form_ids'])):
+            raise serializers.ValidationError({'form_ids': 'Unknown form id.'})
+        problem = campaign_mismatch(chosen, campaign) or department_mismatch(chosen, attrs['department'])
+        if problem:
+            raise serializers.ValidationError({'form_ids': problem})
+        attrs['chosen_forms'] = chosen
+        if attrs['form'] and attrs['department']:
+            problem = department_mismatch([attrs['form']], attrs['department'])
+            if problem:
+                raise serializers.ValidationError({'department': problem})
+        if attrs['form'] and not campaign.forms.filter(pk=attrs['form'].pk).exists():
             raise serializers.ValidationError({'form': 'This form is not part of the campaign.'})
-        if attrs['group_label'] and attrs['group_label'] not in campaign.group_labels:
+        if not attrs['department'] and attrs['group_label'] and attrs['group_label'] not in campaign.group_labels:
             raise serializers.ValidationError({'group_label': 'Not one of the campaign\'s group labels.'})
         return attrs

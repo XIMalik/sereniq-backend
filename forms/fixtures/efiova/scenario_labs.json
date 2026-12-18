@@ -1,0 +1,203 @@
+{
+  "schema_version": 1,
+  "source": "EILL Deep-Dive Participant Assessment & Scenario Lab Form v1.0 (Parts B and C)",
+  "scoring_status": "not_scored",
+  "instruments": [
+    {
+      "instrument_code": "EILL-LAB-A",
+      "instrument_name": "Scenario Lab A – Capacity Collision",
+      "title": "Scenario Lab A – Capacity Collision (EILL Deep-Dive, Part B, anchor)",
+      "version": "1.0",
+      "package_tier": "full",
+      "respondent_role": "executive",
+      "form_group": "executives",
+      "allocation_guidance": "Who should complete it:\nThe CEO/Managing Director, members of the formal executive leadership team, C-suite executives and qualifying senior functional leaders. EILL is for executive and senior leadership participation; it is not intended for every manager or supervisor.\n\nDepartments and job roles to include:\n- Principal executive leadership: Chief Executive Officer (CEO); Managing Director (MD); Country Managing Director; Group Managing Director where that person leads the participating organisation.\n- Executive operations leadership: Chief Operating Officer (COO); Executive Director of Operations; Director of Operations where the role forms part of the executive leadership team.\n- Executive finance leadership: Chief Financial Officer (CFO); Finance Director; Executive Director of Finance where the role forms part of the executive leadership team.\n- Executive people leadership: Chief Human Resources Officer (CHRO); Human Resources Director; Executive Director of Human Resources where the role forms part of the executive leadership team.\n- Executive technology leadership: Chief Information Officer (CIO); Chief Technology Officer (CTO); Chief Digital Officer (CDO); Technology Executive Director where the role forms part of the executive leadership team.\n- Executive commercial leadership: Chief Commercial Officer (CCO); Chief Sales Officer; Chief Marketing Officer (CMO); Commercial Director; Sales Director or Marketing Director where the role forms part of the executive leadership team.\n- Executive risk, legal and governance leadership: Chief Risk Officer (CRO); Chief Compliance Officer; Chief Legal Officer (CLO); General Counsel; Company Secretary where the role is part of the senior executive governance structure.\n- Executive strategy leadership: Chief Strategy Officer; Strategy Director; Executive Director of Corporate Strategy where the role forms part of the executive leadership team.\n- Other executive directors: Executive Directors and senior functional leaders who report directly to the CEO/MD or are formally members of the organisation’s executive leadership team.\n\nImportant: Department Managers, Unit Managers, Team Managers, Supervisors and Team Leads should not automatically receive EILL because they manage people. They qualify only if formally part of the executive or senior leadership team and carrying organisation-level leadership responsibility.\n\nAllocation rule: The standard online EILL and optional scenario-based EILL Deep Dive are not automatically included. Confirm the organisation’s actual leadership structure and invite qualifying leaders only.",
+      "intended_for": [
+        {
+          "department": "hr",
+          "condition": "exec only"
+        },
+        {
+          "department": "operations",
+          "condition": "exec only"
+        },
+        {
+          "department": "finance-and-accounting",
+          "condition": "exec only"
+        },
+        {
+          "department": "marketing-and-communications",
+          "condition": "exec only"
+        },
+        {
+          "department": "sales-and-business-development",
+          "condition": "exec only"
+        },
+        {
+          "department": "it-and-technology",
+          "condition": "exec only"
+        },
+        {
+          "department": "legal-and-compliance",
+          "condition": "exec only"
+        }
+      ],
+      "reference_period": "",
+      "description": "Your organisation is entering its busiest operating period. Demand is forecast to rise by 30% over the next six weeks. At the same time, a non-negotiable regulatory or contractual delivery is due in five weeks. Two critical teams report that they are already operating close to available capacity. A senior operational decision-maker will be unavailable for the next ten working days. Finance has stated that no permanent headcount can be added within the period.",
+      "instructions": "Your task\nWork as an executive group. Record the decisions you make, the reasoning behind them, what you will stop/change/protect, who has authority, what evidence you require, and how you will review the outcome.\n\n1. Identify the three enterprise priorities that should govern the next six weeks.\n2. State what should be stopped, deferred, reduced or protected.\n3. Define who holds decision authority for the major trade-offs and what must be escalated.\n4. Identify the evidence you need before making irreversible commitments.\n5. Decide how capacity should be reallocated across functions and critical processes.\n6. Define how implementation and outcomes will be monitored.",
+      "privacy_notice": "Responses are intended for aggregated team, function, process-group or organisational analysis. They are not designed to create individual employee risk scores or individual employment decisions. Small groups may be combined or withheld where needed to protect respondents.\n\nCompletion note: the Scenario Lab is scored by trained assessors using a separate internal rubric. Participants do not receive the scoring anchors in advance. Scenario Lab results should be interpreted alongside the structured EILL assessment and decision/evidence review. They should not be used as a standalone individual performance, promotion or succession score.",
+      "scale_type": "open_text",
+      "na_option": "none",
+      "is_attributable": true,
+      "items": [
+        {
+          "item_number": 1,
+          "item_code": "EILL-LAB-A-01",
+          "dimension": "prioritisation",
+          "required": true,
+          "text": "Enterprise priorities and trade-offs\nWhat are the most important priorities? What stops, reduces, defers or remains protected?"
+        },
+        {
+          "item_number": 2,
+          "item_code": "EILL-LAB-A-02",
+          "dimension": "decision_rights",
+          "required": true,
+          "text": "Decision rights and escalation\nWho decides what? What stays delegated? What must be escalated?"
+        },
+        {
+          "item_number": 3,
+          "item_code": "EILL-LAB-A-03",
+          "dimension": "evidence_adaptation",
+          "required": true,
+          "text": "Evidence and uncertainty\nWhat evidence is required? What assumptions remain uncertain?"
+        },
+        {
+          "item_number": 4,
+          "item_code": "EILL-LAB-A-04",
+          "dimension": "cross_functional",
+          "required": true,
+          "text": "Cross-functional dependencies\nWhich functions/processes are interdependent? How will conflicts be resolved?"
+        },
+        {
+          "item_number": 5,
+          "item_code": "EILL-LAB-A-05",
+          "dimension": "capacity_management",
+          "required": true,
+          "text": "Capacity decision\nWhat capacity constraint matters most? What changes in scope, timing or resources will you make?"
+        },
+        {
+          "item_number": 6,
+          "item_code": "EILL-LAB-A-06",
+          "dimension": "follow_through",
+          "required": true,
+          "text": "Implementation and review\nWho owns implementation? What outcomes will you monitor and when will the decision be reviewed?"
+        },
+        {
+          "item_number": 7,
+          "item_code": "EILL-LAB-A-07",
+          "dimension": "",
+          "required": false,
+          "text": "Facilitator injects\nThe facilitator will introduce additional information during the exercise. Record any decision you revise and why."
+        }
+      ]
+    },
+    {
+      "instrument_code": "EILL-LAB-B",
+      "instrument_name": "Scenario Lab B – Evidence Reversal Under Operating Pressure",
+      "title": "Scenario Lab B – Evidence Reversal Under Operating Pressure (EILL Deep-Dive, Part C, rotating)",
+      "version": "1.0",
+      "package_tier": "full",
+      "respondent_role": "executive",
+      "form_group": "executives",
+      "allocation_guidance": "Who should complete it:\nThe CEO/Managing Director, members of the formal executive leadership team, C-suite executives and qualifying senior functional leaders. EILL is for executive and senior leadership participation; it is not intended for every manager or supervisor.\n\nDepartments and job roles to include:\n- Principal executive leadership: Chief Executive Officer (CEO); Managing Director (MD); Country Managing Director; Group Managing Director where that person leads the participating organisation.\n- Executive operations leadership: Chief Operating Officer (COO); Executive Director of Operations; Director of Operations where the role forms part of the executive leadership team.\n- Executive finance leadership: Chief Financial Officer (CFO); Finance Director; Executive Director of Finance where the role forms part of the executive leadership team.\n- Executive people leadership: Chief Human Resources Officer (CHRO); Human Resources Director; Executive Director of Human Resources where the role forms part of the executive leadership team.\n- Executive technology leadership: Chief Information Officer (CIO); Chief Technology Officer (CTO); Chief Digital Officer (CDO); Technology Executive Director where the role forms part of the executive leadership team.\n- Executive commercial leadership: Chief Commercial Officer (CCO); Chief Sales Officer; Chief Marketing Officer (CMO); Commercial Director; Sales Director or Marketing Director where the role forms part of the executive leadership team.\n- Executive risk, legal and governance leadership: Chief Risk Officer (CRO); Chief Compliance Officer; Chief Legal Officer (CLO); General Counsel; Company Secretary where the role is part of the senior executive governance structure.\n- Executive strategy leadership: Chief Strategy Officer; Strategy Director; Executive Director of Corporate Strategy where the role forms part of the executive leadership team.\n- Other executive directors: Executive Directors and senior functional leaders who report directly to the CEO/MD or are formally members of the organisation’s executive leadership team.\n\nImportant: Department Managers, Unit Managers, Team Managers, Supervisors and Team Leads should not automatically receive EILL because they manage people. They qualify only if formally part of the executive or senior leadership team and carrying organisation-level leadership responsibility.\n\nAllocation rule: The standard online EILL and optional scenario-based EILL Deep Dive are not automatically included. Confirm the organisation’s actual leadership structure and invite qualifying leaders only.",
+      "intended_for": [
+        {
+          "department": "hr",
+          "condition": "exec only"
+        },
+        {
+          "department": "operations",
+          "condition": "exec only"
+        },
+        {
+          "department": "finance-and-accounting",
+          "condition": "exec only"
+        },
+        {
+          "department": "marketing-and-communications",
+          "condition": "exec only"
+        },
+        {
+          "department": "sales-and-business-development",
+          "condition": "exec only"
+        },
+        {
+          "department": "it-and-technology",
+          "condition": "exec only"
+        },
+        {
+          "department": "legal-and-compliance",
+          "condition": "exec only"
+        }
+      ],
+      "reference_period": "",
+      "description": "A critical service has deteriorated for three weeks. Initial reporting attributes the problem to one frontline function, and senior leadership is under pressure to act quickly. Customer complaints are increasing and an important client has asked for a recovery plan within 24 hours. The first data pack is incomplete but appears to support the initial diagnosis.",
+      "instructions": "Your task\nWork as an executive group. Record the decisions you make, the reasoning behind them, what you will stop/change/protect, who has authority, what evidence you require, and how you will review the outcome.\n\n7. Decide what immediate action should be taken before the diagnosis is fully confirmed.\n8. Define who owns the incident decision and what requires escalation.\n9. Identify the evidence needed to distinguish symptom from root cause.\n10. Decide what functions must be involved and how their competing priorities will be resolved.\n11. Protect critical operating capacity while the issue is investigated.\n12. Define how the recovery decision will be reviewed.",
+      "privacy_notice": "Responses are intended for aggregated team, function, process-group or organisational analysis. They are not designed to create individual employee risk scores or individual employment decisions. Small groups may be combined or withheld where needed to protect respondents.\n\nCompletion note: the Scenario Lab is scored by trained assessors using a separate internal rubric. Participants do not receive the scoring anchors in advance. Scenario Lab results should be interpreted alongside the structured EILL assessment and decision/evidence review. They should not be used as a standalone individual performance, promotion or succession score.",
+      "scale_type": "open_text",
+      "na_option": "none",
+      "is_attributable": true,
+      "items": [
+        {
+          "item_number": 1,
+          "item_code": "EILL-LAB-B-01",
+          "dimension": "prioritisation",
+          "required": true,
+          "text": "Enterprise priorities and trade-offs\nWhat are the most important priorities? What stops, reduces, defers or remains protected?"
+        },
+        {
+          "item_number": 2,
+          "item_code": "EILL-LAB-B-02",
+          "dimension": "decision_rights",
+          "required": true,
+          "text": "Decision rights and escalation\nWho decides what? What stays delegated? What must be escalated?"
+        },
+        {
+          "item_number": 3,
+          "item_code": "EILL-LAB-B-03",
+          "dimension": "evidence_adaptation",
+          "required": true,
+          "text": "Evidence and uncertainty\nWhat evidence is required? What assumptions remain uncertain?"
+        },
+        {
+          "item_number": 4,
+          "item_code": "EILL-LAB-B-04",
+          "dimension": "cross_functional",
+          "required": true,
+          "text": "Cross-functional dependencies\nWhich functions/processes are interdependent? How will conflicts be resolved?"
+        },
+        {
+          "item_number": 5,
+          "item_code": "EILL-LAB-B-05",
+          "dimension": "capacity_management",
+          "required": true,
+          "text": "Capacity decision\nWhat capacity constraint matters most? What changes in scope, timing or resources will you make?"
+        },
+        {
+          "item_number": 6,
+          "item_code": "EILL-LAB-B-06",
+          "dimension": "follow_through",
+          "required": true,
+          "text": "Implementation and review\nWho owns implementation? What outcomes will you monitor and when will the decision be reviewed?"
+        },
+        {
+          "item_number": 7,
+          "item_code": "EILL-LAB-B-07",
+          "dimension": "",
+          "required": false,
+          "text": "Facilitator injects\nThe facilitator will introduce additional information during the exercise. Record any decision you revise and why."
+        }
+      ]
+    }
+  ]
+}

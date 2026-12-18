@@ -60,7 +60,7 @@ Existing quirk (unchanged): `FormViewSet` only finds forms the `X-ACCESS-KEY` he
 
 ## Privacy
 
-- `Submission` has no key, IP or user-agent field. `submitted_by` is forced to NULL for non-attributable forms.
+- `Submission` has no IP or user-agent field. It records `access_key` (admin-only, never in any API) except when that would identify one person: a single-use key on an anonymous instrument is never linked. Reusable keys and attributable forms (EILL, CPDA, labs) are linked. `submitted_by` is forced to NULL for non-attributable forms.
 - Submission timestamps of non-attributable forms are coarsened to the day; keys expose only used/unused.
 - No per-individual score is computed or exposed. Per-respondent dimension means exist only transiently
   while aggregating.
@@ -89,3 +89,74 @@ All rules are placeholders until Sereniq supplies the official methodology, and 
 - Dimension and item-to-dimension mapping, and the pilot-to-full item mapping, are in the fixture.
 - Cross-tier comparison matches by `construct_key` and dimension and flags: versions differ (v1.x vs v2.1),
   pilot reference periods are looser, pilot dimensions use fewer items, and per-item `wording_identical`.
+
+## Access keys for a custom set of forms
+
+- `AccessKey.forms` (many-to-many) is the set of forms a key opens. If it is non-empty the key opens exactly those forms
+  (any tier) and the pilot/sub flags are ignored. If it is empty the key behaves as before (all forms of its tier flags).
+- `Form.form_group` says who should answer a form: `employees` (EPA, WDAI, OCEI), `visibility_staff` (CRI),
+  `process_owners` (CPDA), `executives` (EILL), `invited_employees` (ESS). It is not frozen wording, so it can change
+  after submissions exist. `seed_efiova` sets it.
+- Creating keys (admin only): `POST /api/access-keys/generate/` or `POST /api/admin/access-keys/generate_key/` with
+  `company_name` and any of `form_ids`, `form_groups`, `form_type` (limits groups to `pilot` or `sub`).
+  `PATCH /api/admin/access-keys/{id}/assign_forms/` replaces a key's forms; an empty list reverts it to tier access.
+- Reading: `GET /api/forms/` (header `X-ACCESS-KEY`) returns only the key's forms; add `?form_group=executives` to narrow.
+  `POST /api/forms/validate_key/` returns the key's forms with their groups.
+
+## Respondent API (public, key-based)
+
+- `GET /api/assessments/<key>/` returns the forms the key opens, with questions and options (no scoring metadata).
+  Optional `?form_group=`. `GET /api/assessments/<key>/forms/<id>/` returns one.
+- `POST /api/assessments/<key>/forms/<id>/submit/` with
+  `{"consent_acknowledged": true, "process_name": "", "answers": [{"question": 1, "option": 4}, ...]}`.
+  A scale answer is `option` (id), or `numeric_value` (1-5), or `is_not_applicable: true`. Free text uses `answer_text`
+  (max 5000 characters). Required questions must be answered; duplicates, unknown questions and bad options return 400
+  and nothing is written. Consent is mandatory. `process_name` is CPDA only.
+- Invalid, expired, inactive or used keys return 403. A form outside the key returns 404.
+- Campaign keys (single-use) open only their campaign's form while the campaign is active; the group label comes from the
+  key and is stored on the submission; the key is marked used (date only) in the same transaction. Other keys can be
+  reused by any number of respondents and their submissions are not attached to a campaign, so they do not appear in
+  campaign reports.
+- Submissions store no IP or user agent and are never linked to a logged-in user. The key is stored only as described under Privacy above. Throttled: 120 reads/min and
+  20 submissions/hour per IP (`DEFAULT_THROTTLE_RATES` in settings).
+
+## EILL Deep-Dive scenario labs
+
+`EILL-LAB-A` (Capacity Collision, anchor) and `EILL-LAB-B` (Evidence Reversal Under Operating Pressure, rotating) are
+free-text forms (`scale_type = open_text`, group `executives`, attributable) seeded from `scenario_labs.json`. Each has
+six decision-record questions (mapped to the six EILL dimensions) and an optional facilitator-injects question. Part A of
+the deep-dive is the existing EILL full form (identical 18 items). Answers are only recorded; they are not scored or
+aggregated, and the reporting endpoints say so. A rotating scenario is a new lab form version assigned to the key.
+Assign `EILL` + both labs to one key to run the deep-dive.
+
+## Who each form is for (`Form.intended_for`)
+
+`intended_for` is a **list of departments**, each with the condition from the allocation guide's cross-reference table where
+there is one:
+
+```json
+"intended_for": ["HR (process-linked)", "Operations", "Legal and Compliance (only if process-linked)"]
+```
+
+Departments where the table says n/a are left out. Pilot and full forms of an instrument share the list; the scenario labs use
+EILL's. There are ten departments (`forms.Role`, shown as **Departments** in the admin), and each form's list is edited in the
+**Intended for** table on its admin page. `GET /api/forms/role_options/` lists the active departments.
+`allocation_guidance` holds the guide's wording and is also returned by the form APIs.
+
+`seed_efiova` fills these in only while a form has none, so admin changes survive a re-seed.
+
+## Department keys (`AccessKey.department`)
+
+A key may be for one department. Set it in the admin, or send `department` (a slug from `GET /api/forms/role_options/`) to
+either key-generation API. The key then returns only that department in `intended_for` (still a list), adds `department` to the
+`/api/assessments/<key>/` and `validate_key` responses, and never opens a form that doesn't apply to it. Assigning such a form
+is rejected. A key without a department behaves as before.
+
+Keys are reusable until they expire or are deactivated, unless `is_single_use` is set: then the first submission uses it up.
+
+## Campaign keys and shared use
+
+Choose a campaign when creating a key and its company and package tier come from the campaign. Forms are picked per key
+from the campaign's forms (`form_ids` on the campaign `access-keys` endpoint); a key with none picked opens all of them. The key's department is the group label in reports; forms that don't apply to it are left out.
+Keys are shared: many people can submit many forms with one key. Without a campaign, pick the company (organisation), then
+forms. Rate limits are per key and IP address (300 reads a minute, 500 submissions an hour).
